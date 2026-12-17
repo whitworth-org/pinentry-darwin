@@ -42,7 +42,7 @@ jobs:
       actions: read  # cache telemetry + harden-runner egress baseline
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.22.1
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -118,7 +118,7 @@ jobs:
       contents: read
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.22.1
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -142,7 +142,7 @@ jobs:
         # where code-scanning SARIF upload requires GHAS. Findings surface
         # as PR annotations instead. (Re-enable if the repo goes public or
         # buys GHAS.) zizmor is a hard gate: non-zero exit fails the job.
-        uses: zizmorcore/zizmor-action@v0.7.1
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           advanced-security: false
           annotations: true
