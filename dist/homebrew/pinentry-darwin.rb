@@ -3,11 +3,11 @@
 #
 # Homebrew formula for pinentry-darwin.
 #
-# Place this file in a tap repository (e.g. github.com/whitworth-org/homebrew-tap)
-# at Formula/pinentry-darwin.rb, then:
+# After each release, copy this file to Formula/pinentry-darwin.rb in
+# github.com/whitworth-org/homebrew-tap. Users install it by its full name,
+# because Homebrew refuses short names from taps they have not trusted:
 #
-#   brew tap whitworth-org/tap
-#   brew install pinentry-darwin
+#   brew install whitworth-org/tap/pinentry-darwin
 #
 # Two install modes:
 #   * Bottle (default once releases are published): downloads the notarized
