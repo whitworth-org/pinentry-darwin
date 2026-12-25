@@ -40,12 +40,14 @@ public struct BundlePaths {
     public let binary: String
     public let infoPlist: String
     public let entitlementsSrc: String
+    public let embeddedProfile: String
 
     public init(bundle: String, repoRoot: String) {
         self.bundle = bundle
         self.binary = bundle + "/Contents/MacOS/pinentry-darwin"
         self.infoPlist = bundle + "/Contents/Info.plist"
         self.entitlementsSrc = repoRoot + "/App/pinentry-darwin.entitlements"
+        self.embeddedProfile = bundle + "/Contents/embedded.provisionprofile"
     }
 }
 
@@ -311,15 +313,8 @@ public func checkEntitlements(
 /// to the repo-source file for unsigned dev builds. Returns nil if
 /// neither is available, in which case the caller silently no-ops.
 func loadEntitlements(_ paths: BundlePaths) -> [String: Any]? {
-    // Try codesign-embedded first.
-    if let embedded = try? runProcess(
-        "/usr/bin/codesign",
-        ["-d", "--entitlements", "-", "--xml", paths.bundle]
-    ), embedded.didSucceed, !embedded.stdout.isEmpty,
-       let data = embedded.stdout.data(using: .utf8),
-       let raw = try? parsePropertyList(data),
-       let dict = raw as? [String: Any] {
-        return dict
+    if let embedded = loadEmbeddedEntitlements(paths) {
+        return embedded
     }
     // Fall back to repo source.
     let url = URL(fileURLWithPath: paths.entitlementsSrc)
@@ -329,6 +324,18 @@ func loadEntitlements(_ paths: BundlePaths) -> [String: Any]? {
         return nil
     }
     return dict
+}
+
+/// The entitlements in the bundle's signature, or nil if it carries none.
+func loadEmbeddedEntitlements(_ paths: BundlePaths) -> [String: Any]? {
+    guard let embedded = try? runProcess(
+        "/usr/bin/codesign",
+        ["-d", "--entitlements", "-", "--xml", paths.bundle]
+    ), embedded.didSucceed, !embedded.stdout.isEmpty,
+       let raw = try? parsePropertyList(Data(embedded.stdout.utf8)) else {
+        return nil
+    }
+    return raw as? [String: Any]
 }
 
 func isEntitlementTrue(_ plist: [String: Any], key: String) -> Bool {

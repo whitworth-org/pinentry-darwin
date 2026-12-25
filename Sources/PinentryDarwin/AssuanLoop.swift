@@ -315,8 +315,7 @@ final class AssuanLoop {
         // Build an LAContext for this request. The sanitized SETDESC
         // becomes the Touch ID sheet's `localizedReason` so the user can
         // confirm the prompt is for THEIR GPG key (anti-phishing).
-        // Reused across the cache lookup and any future SE unwrap within
-        // touchIDAuthenticationAllowableReuseDuration.
+        // Shared by the keychain read and the Secure Enclave unwrap.
         Authenticator.logCapabilityOnce()
         let reason = Authenticator.sanitize(dialog.description)
         let laContext = Authenticator.makeContext(reason: reason)

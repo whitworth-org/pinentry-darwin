@@ -21,7 +21,7 @@ final class AuditBundleTests: XCTestCase {
 
     /// Build a minimal .app skeleton with an Info.plist + entitlements +
     /// a stub executable. Returns the bundle path.
-    private func makeSkeleton(
+    func makeSkeleton(
         bundleName: String = "stub.app",
         infoPlist: [String: Any]? = nil,
         entitlements: [String: Any]? = nil,
@@ -95,14 +95,14 @@ final class AuditBundleTests: XCTestCase {
     /// `<repoRoot>/App/pinentry-darwin.entitlements`; our skeleton
     /// places that file alongside the bundle dir, so the repo root is
     /// the parent of the bundle.
-    private func repoRoot(for bundle: URL) -> String {
+    func repoRoot(for bundle: URL) -> String {
         bundle.deletingLastPathComponent().path
     }
 
     // MARK: - End-to-end binary tests
 
     /// Locate the audit-bundle binary built by swift build.
-    private func locateAuditBinary() throws -> URL {
+    func locateAuditBinary() throws -> URL {
         let candidates = [
             ".build/debug/audit-bundle",
             ".build/arm64-apple-macosx/debug/audit-bundle",
@@ -117,7 +117,7 @@ final class AuditBundleTests: XCTestCase {
         throw XCTSkip("audit-bundle binary not built; run `swift build --product audit-bundle`")
     }
 
-    private struct RunResult {
+    struct RunResult {
         let exitCode: Int32
         let stdout: String
         let stderr: String
@@ -405,7 +405,7 @@ final class AuditBundleTests: XCTestCase {
     /// rewriting its libSystem load to an @rpath-relative install name.
     /// Skips the test (rather than failing) when the C toolchain or
     /// install_name_tool is unavailable, mirroring locateAuditBinary().
-    private func installMachOExecutable(
+    func installMachOExecutable(
         in bundle: URL,
         addRpath: String?,
         rewriteToRpath: Bool
@@ -438,7 +438,7 @@ final class AuditBundleTests: XCTestCase {
 
     /// Run a build tool, throwing XCTSkip if it is absent and a plain
     /// error if it runs but fails.
-    private func runTool(_ executable: String, _ arguments: [String]) throws {
+    func runTool(_ executable: String, _ arguments: [String]) throws {
         guard FileManager.default.isExecutableFile(atPath: executable) else {
             throw XCTSkip("\(executable) unavailable; cannot build Mach-O fixture")
         }
@@ -462,7 +462,7 @@ final class AuditBundleTests: XCTestCase {
         }
     }
 
-    private func runAuditCD(
+    func runAuditCD(
         _ binary: URL,
         arguments: [String],
         cwd: String

@@ -9,8 +9,9 @@
 // Usage:
 //   swift run audit-bundle                        # default bundle path
 //   swift run audit-bundle path/to/app            # explicit path
-//   swift run audit-bundle --release              # require Developer ID
-//                                                   + stapled notarization
+//   swift run audit-bundle --release              # require Developer ID,
+//                                                   stapled notarization
+//                                                   and a matching profile
 //   swift run audit-bundle --release path/to/app
 //
 // Exit codes:
@@ -38,7 +39,7 @@ while i < argv.count {
     } else if arg == "--help" || arg == "-h" {
         print("""
             Usage: audit-bundle [--release] [path/to/app]
-              --release   require Developer ID + stapled notarization
+              --release   require Developer ID, stapled notarization and a matching profile
               path        defaults to build/pinentry-darwin.app
             """)
         exit(0)
@@ -73,6 +74,11 @@ checkEntitlements(paths, releaseMode: releaseMode, &findings)
 let expectedTeam =
     ProcessInfo.processInfo.environment["PINENTRY_DARWIN_TEAM_ID"] ?? defaultTeamIdentifier
 checkCodesign(paths, releaseMode: releaseMode, expectedTeamId: expectedTeam, &findings)
+if releaseMode {
+    let identity = ReleaseIdentity(
+        team: expectedTeam, bundleIdentifier: "org.whitworth.pinentry-darwin")
+    checkProvisioning(paths, identity: identity, &findings)
+}
 
 if findings.count == 0 {
     emitPass(bundlePath)
