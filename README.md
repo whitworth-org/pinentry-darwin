@@ -60,7 +60,7 @@ export SSH_SK_PROVIDER=/usr/lib/ssh-keychain.dylib
 
 ## Security
 
-- Passphrases stay in locked memory, are zeroed after use and are never logged.
+- Passphrases are never logged. The app keeps them in locked memory and zeroes them after use, but the SwiftUI text field holds its own copy of what you type, which the app cannot zero.
 - Secure Keyboard Entry is always on while the passphrase dialog is open.
 - Hardened Runtime blocks debuggers from attaching.
 - App Sandbox is off because it breaks the pipes `gpg-agent` uses.
