@@ -1,76 +1,91 @@
 # pinentry-darwin
 
-SwiftUI passphrase dialog for `gpg-agent`. A drop-in replacement for `pinentry-mac`: same Assuan protocol, same Keychain entries. macOS 26+, Apple Silicon.
+A native macOS passphrase dialog for `gpg-agent`. It replaces `pinentry-mac` and reads its Keychain entries. Requires macOS 26 on Apple Silicon.
 
 ## Install
 
-Download the `.pkg` from the [latest release](../../releases/latest):
+With Homebrew:
+
+```sh
+brew tap whitworth-org/tap
+brew trust whitworth-org/tap
+brew install pinentry-darwin
+```
+
+Or download the `.pkg` from the [latest release](../../releases/latest):
 
 ```sh
 sudo installer -pkg pinentry-darwin-*.pkg -target /
 ```
 
-Point `gpg-agent` at it and restart the agent:
+## Set up
+
+Point `gpg-agent` at pinentry-darwin and restart it:
 
 ```sh
-/Applications/pinentry-darwin.app/Contents/MacOS/pinentry-darwin --configure-gpg-agent
+pinentry-darwin --configure-gpg-agent
 gpgconf --kill gpg-agent
 ```
 
-This sets `pinentry-program` in `$GNUPGHOME/gpg-agent.conf` (default `~/.gnupg`), replacing any existing line such as `pinentry-mac`'s. Other options are untouched and a symlinked config is followed. Running it again changes nothing.
+If you used the `.pkg`, run `/Applications/pinentry-darwin.app/Contents/MacOS/pinentry-darwin` instead of `pinentry-darwin`.
 
-## pass
+This sets `pinentry-program` in `gpg-agent.conf`, under `$GNUPGHOME` or `~/.gnupg`, and leaves other options alone. `gpg`, `pass` and signed Git commits then prompt through pinentry-darwin.
 
-`pass` runs `gpg`, which asks `gpg-agent`, which launches the configured pinentry. After the setup above, `pass show <entry>` prompts through pinentry-darwin.
+The dialog needs a window session, so it cannot prompt over plain SSH.
 
-- With a custom GnuPG home, run the configure command with `GNUPGHOME=<dir>` set (this also covers `PASSWORD_STORE_GPG_OPTS="--homedir <dir>"`).
-- The dialog needs a window session. There is no TTY fallback, so `pass` over plain SSH cannot prompt.
+## Saved passphrases
 
-## Verify
+**Save in Keychain** is ticked by default. Reading a saved passphrase requires Touch ID or your login password.
+
+Each passphrase is encrypted with AES-256-GCM under its own ML-KEM-1024 key in the Secure Enclave, so only the Mac that saved it can read it.
+
+Run `pinentry-darwin --preferences` to turn saving off, or to set the authentication and expiry for each key.
+
+## SSH keys
+
+The **SSH** tab in Settings manages Secure Enclave keys through Apple's `sc_auth` and `ssh-add`. To use them, add this to your shell profile:
 
 ```sh
-spctl -a -vv -t exec /Applications/pinentry-darwin.app
-codesign -dvv /Applications/pinentry-darwin.app 2>&1 | grep -E 'TeamIdentifier|Notarization'
+export SSH_SK_PROVIDER=/usr/lib/ssh-keychain.dylib
 ```
 
-Expect `source=Notarized Developer ID`, `TeamIdentifier=KHJA84J3YW`, `Notarization Ticket=stapled`.
+`ssh` then asks for Touch ID on each connection.
 
 ## Compatibility
 
-- Reads `pinentry-mac` Keychain entries (`service=GnuPG`, `account=<fingerprint>`); no migration.
-- Honours `org.gpgtools.common` defaults `UseKeychain`, `DisableKeychain`, `ShowPassphrase` when its own preferences are unset.
-- Assuan commands: `GETPIN`, `CONFIRM`, `MESSAGE`, `SETREPEAT`, `SETKEYINFO`, `SETQUALITYBAR`, `SETTIMEOUT`, `OPTION`, `GETINFO`, `CLEARPASSPHRASE`, `RESET`, `BYE` (`gpg-agent` 2.4+).
-- Not implemented: `SETGENPIN`, curses TTY fallback, non-English locales.
-
-## Secure Enclave SSH keys
-
-`pinentry-darwin --preferences`, **SSH** tab: creates and manages Secure Enclave-backed keys by running `sc_auth create-ctk-identity -k p-256-ne -t bio` and `ssh-add -K -S /usr/lib/ssh-keychain.dylib`. The private key never leaves the Secure Enclave; the app holds only public hashes, fingerprints and labels.
-
-```sh
-export SSH_SK_PROVIDER=/usr/lib/ssh-keychain.dylib   # shell profile
-```
-
-`ssh` then prompts for Touch ID on each connection.
-
-## Build
-
-```sh
-make build                                           # build/pinentry-darwin.app
-make test
-make release SIGNER_NAME="<name>" VERSION=<version>  # sign, notarize, pkg, tarball
-make check-touch-id                                  # test Keychain and Touch ID on the signed app
-```
-
-Requires Swift 6.2+ and the macOS 26 SDK. `make release` also needs a Developer ID and a `notarytool` keychain profile (`xcrun notarytool store-credentials`).
+- Works with `gpg-agent` 2.4 and later.
+- `pinentry-mac` Keychain entries are read in place, with no migration.
+- The `org.gpgtools.common` defaults `UseKeychain`, `DisableKeychain` and `ShowPassphrase` apply until you change the matching setting.
+- `SETGENPIN`, terminal prompts and languages other than English are not supported.
 
 ## Security
 
-- Passphrases never touch `Swift.String`. They live in `mlock`'d, zero-on-`deinit` buffers and stream straight to the Assuan `D` line; no log line reaches them.
-- Secure Keyboard Entry is always on while the passphrase dialog is open; it cannot be disabled.
-- Hardened Runtime on; `get-task-allow=false` blocks `task_for_pid` debugger attach.
-- App Sandbox off by design: it breaks the stdio pipes `gpg-agent` passes to its child.
-- No third-party dependencies.
+- Passphrases stay in locked memory, are zeroed after use and are never logged.
+- Secure Keyboard Entry is always on while the passphrase dialog is open.
+- Hardened Runtime blocks debuggers from attaching.
+- App Sandbox is off because it breaks the pipes `gpg-agent` uses.
+- There are no third-party dependencies.
+
+Releases are signed and notarized. To check an installed `.pkg`:
+
+```sh
+spctl -a -vv -t exec /Applications/pinentry-darwin.app
+```
+
+Expect `source=Notarized Developer ID` and team `KHJA84J3YW`.
+
+## Build
+
+Requires Swift 6.2 and the macOS 26 SDK.
+
+```sh
+make build           # build/pinentry-darwin.app
+make test
+make check-touch-id  # test saving with a signed app
+```
+
+`make release SIGNER_NAME="<name>"` signs, notarizes and packages. It needs Developer ID certificates and a `notarytool` keychain profile. `make help` lists every target.
 
 ## License
 
-[MIT](LICENSE). Window styling adapted from [Ghostty](https://github.com/ghostty-org/ghostty) (MIT). Assuan behaviour follows the GnuPG pinentry spec; the implementation is original, not derived from GPL sources.
+[MIT](LICENSE). Window styling is adapted from [Ghostty](https://github.com/ghostty-org/ghostty) (MIT). The Assuan code is original, written from the GnuPG pinentry spec rather than GPL sources.
