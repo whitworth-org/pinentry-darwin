@@ -117,13 +117,19 @@ struct AccessControlCreationError: Error {
 extension KeyPolicy {
 
     /// Build the `SecAccessControl` for this policy.
-    func makeSecAccessControl() throws(AccessControlCreationError) -> SecAccessControl {
+    ///
+    /// `additionalFlags` is for Secure Enclave keys, which need `.privateKeyUsage`: without it
+    /// the enclave generates the key but refuses every operation with it. Keychain items must
+    /// not carry that flag.
+    func makeSecAccessControl(
+        additionalFlags: SecAccessControlCreateFlags = []
+    ) throws(AccessControlCreationError) -> SecAccessControl {
         var cfError: Unmanaged<CFError>?
         // `&cfError` is only written by the call, and only on failure.
         guard let control = unsafe SecAccessControlCreateWithFlags(
             kCFAllocatorDefault,
             secAccessibility,
-            secAccessControlFlags,
+            secAccessControlFlags.union(additionalFlags),
             &cfError
         ) else {
             // On failure the function returns a +1 CFError, so `takeRetainedValue` balances it.

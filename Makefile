@@ -50,6 +50,7 @@ ICON_DEST       := $(APP_RESOURCES)/Icon.icns
 
 ENTITLEMENTS    := App/$(APP_NAME).entitlements
 INFO_PLIST      := App/Info.plist
+PROFILE         := App/$(APP_NAME).provisionprofile
 FORMULA         := dist/homebrew/$(APP_NAME).rb
 
 ZIP_PATH        := $(BUILD_DIR)/$(APP_NAME).zip
@@ -72,7 +73,7 @@ help:
 	@echo "  integration-check spawn a real gpg-agent against the binary, probe non-interactively"
 	@echo "  check-touch-id  save, read and delete a test passphrase with a signed app (interactive)"
 	@echo "  audit           static-audit the built .app bundle (Mach-O, plist, entitlements)"
-	@echo "  audit-release   like audit, plus require Developer ID + stapled notarization"
+	@echo "  audit-release   like audit, plus require Developer ID, notarization and profile"
 	@echo "  check-signing   verify Developer ID identity for Team $(TEAM_ID)"
 	@echo "  check-formula   verify the Homebrew formula has no placeholder / version drift"
 	@echo "  sign            codesign the .app bundle (depends: build, check-signing)"
@@ -168,7 +169,11 @@ check-formula:
 	fi
 	@echo "Formula $(FORMULA) is release-ready (version $(VERSION), no placeholders)."
 
+# The keychain entitlements only work with the provisioning profile embedded
+# in the bundle. The profile must be copied before codesign runs, because the
+# signature covers it. Unsigned `make build` bundles get neither.
 sign: build check-signing
+	install -m 644 $(PROFILE) $(APP_CONTENTS)/embedded.provisionprofile
 	@# AMFI's XML parser rejects long XML comments in entitlements files
 	@# ("AMFIUnserializeXML: syntax error"). plutil -convert xml1 emits a
 	@# normalised, comment-free plist that codesign accepts.
@@ -177,6 +182,14 @@ sign: build check-signing
 		--entitlements $(BUILD_DIR)/entitlements.plist \
 		--sign $(TEAM_ID) \
 		$(APP_BUNDLE)
+	@# macOS kills the app at launch if the certificate, entitlements and
+	@# profile disagree. Notarization does not check that, so start it once.
+	@printf 'BYE\n' | $(APP_MACOS)/$(APP_NAME) >/dev/null || { \
+		echo "ERROR: the signed app does not start (exit 137 means macOS killed it)."; \
+		echo "       Check that $(PROFILE) includes the certificate"; \
+		echo "       that signed the app and matches $(ENTITLEMENTS)."; \
+		exit 1; \
+	}
 	@echo "Signed $(APP_BUNDLE)"
 
 notarize: sign

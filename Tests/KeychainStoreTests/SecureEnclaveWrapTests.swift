@@ -5,10 +5,11 @@
 //
 // Two layers:
 //   1. Always-on unit tests for the wire-format detection, SE key store
-//      persistence, and error paths that do NOT require SE hardware.
+//      persistence, sealing, and error paths. None of them prompt; those
+//      that need an SE skip without one.
 //   2. Hardware round-trip tests gated by PINENTRY_DARWIN_RUN_SE_TESTS=1
 //      AND `SecureEnclave.isAvailable`. These actually create an SE
-//      key and perform ECDH; the .userPresence ACL means the test runner
+//      key and decapsulate with it; the .userPresence ACL means the test runner
 //      will see a Touch ID prompt on unwrap. Opt-in only.
 
 import XCTest
@@ -34,14 +35,21 @@ final class SecureEnclaveWrapTests: XCTestCase {
         XCTAssertFalse(SecureEnclaveWrap.isWrapped(Data("hunter2".utf8)))
     }
 
-    func testIsWrappedRejectsVersion1FollowedByNonX963Marker() {
-        // 0x01 0x01 — version is right but X9.63 marker is wrong.
+    func testIsWrappedRejectsVersion1FollowedByNonMarker() {
+        // 0x01 0x01 — version is right but marker byte is wrong.
         XCTAssertFalse(SecureEnclaveWrap.isWrapped(Data([0x01, 0x01, 0x02, 0x03])))
     }
 
-    func testIsWrappedAcceptsVersion1AndX963Marker() {
-        // 0x01 0x04 — version + X9.63 uncompressed marker.
+    func testIsWrappedAcceptsVersion1AndMarker() {
+        // 0x01 0x04 — version + marker byte.
         XCTAssertTrue(SecureEnclaveWrap.isWrapped(Data([0x01, 0x04, 0xAA, 0xBB])))
+    }
+
+    func testIsWrappedAcceptsCurrentVersionButNotUnknownOnes() {
+        let current = SecureEnclaveWrap.currentVersion
+        XCTAssertTrue(SecureEnclaveWrap.isWrapped(Data([current, 0x04, 0xAA])))
+        XCTAssertFalse(SecureEnclaveWrap.isWrapped(Data([0x00, 0x04, 0xAA])))
+        XCTAssertFalse(SecureEnclaveWrap.isWrapped(Data([current + 1, 0x04, 0xAA])))
     }
 
     /// The `SecureBytes` overload (used on keychain read-back, where the payload may be a
@@ -121,7 +129,7 @@ final class SecureEnclaveWrapTests: XCTestCase {
 
         XCTAssertNil(store.loadDataRepresentation(fingerprint: fpr))
 
-        store.store(dataRepresentation: payload, fingerprint: fpr)
+        try store.store(dataRepresentation: payload, fingerprint: fpr)
         XCTAssertEqual(store.loadDataRepresentation(fingerprint: fpr), payload)
     }
 
@@ -131,8 +139,8 @@ final class SecureEnclaveWrapTests: XCTestCase {
         let fpr = "ABCDABCDABCDABCDABCDABCDABCDABCDABCDABCD"
         defer { store.remove(fingerprint: fpr) }
 
-        store.store(dataRepresentation: Data([0x01, 0x02]), fingerprint: fpr)
-        store.store(dataRepresentation: Data([0x03, 0x04, 0x05]), fingerprint: fpr)
+        try store.store(dataRepresentation: Data([0x01, 0x02]), fingerprint: fpr)
+        try store.store(dataRepresentation: Data([0x03, 0x04, 0x05]), fingerprint: fpr)
         XCTAssertEqual(store.loadDataRepresentation(fingerprint: fpr), Data([0x03, 0x04, 0x05]))
     }
 
@@ -140,7 +148,7 @@ final class SecureEnclaveWrapTests: XCTestCase {
         try skipIfKeychainDisabled()
         let store = keychainHandleStore()
         let fpr = "ABCDABCDABCDABCDABCDABCDABCDABCDABCDABCD"
-        store.store(dataRepresentation: Data([0xAA]), fingerprint: fpr)
+        try store.store(dataRepresentation: Data([0xAA]), fingerprint: fpr)
         store.remove(fingerprint: fpr)
         XCTAssertNil(store.loadDataRepresentation(fingerprint: fpr))
         // Idempotent: a second remove must not throw.
@@ -153,7 +161,7 @@ final class SecureEnclaveWrapTests: XCTestCase {
         let lower = "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcd"
         let upper = lower.uppercased()
         defer { store.remove(fingerprint: lower) }
-        store.store(dataRepresentation: Data([0xAA]), fingerprint: lower)
+        try store.store(dataRepresentation: Data([0xAA]), fingerprint: lower)
         XCTAssertEqual(store.loadDataRepresentation(fingerprint: upper), Data([0xAA]))
     }
 
@@ -172,7 +180,7 @@ final class SecureEnclaveWrapTests: XCTestCase {
         let context = LAContext()
         do {
             _ = try SecureEnclaveWrap.unwrap(
-                blob: Data([0x01]),
+                blob: Data([SecureEnclaveWrap.currentVersion]),
                 fingerprint: "abcd",
                 context: context,
                 store: store
@@ -188,10 +196,9 @@ final class SecureEnclaveWrapTests: XCTestCase {
         try skipIfNoSE()
         let store = keychainHandleStore()
         let context = LAContext()
-        // version 0x02 followed by 100 bytes of padding — long enough to
-        // pass the minimum-length gate (1 + 65 + 28 = 94 bytes) so we
-        // exercise the version check itself.
-        var blob = Data([0x02])
+        // A version 0x01 blob (never openable) is shorter than any current
+        // one; it must be reported by version, not as malformed.
+        var blob = Data([0x01])
         blob.append(contentsOf: repeatElement(UInt8(0xAA), count: 100))
         do {
             _ = try SecureEnclaveWrap.unwrap(
@@ -202,19 +209,18 @@ final class SecureEnclaveWrapTests: XCTestCase {
             )
             XCTFail("expected unsupportedVersion")
         } catch SecureEnclaveWrapError.unsupportedVersion(let v) {
-            XCTAssertEqual(v, 0x02)
+            XCTAssertEqual(v, 0x01)
         }
     }
 
     @MainActor
-    func testUnwrapRejectsBadX963Marker() throws {
+    func testUnwrapRejectsBadMarker() throws {
         try skipIfNoSE()
         let store = keychainHandleStore()
         let context = LAContext()
-        // Version is right (0x01) but the pubkey byte at offset 1 is
-        // not 0x04. Pad to >= minimum length.
-        var blob = Data([0x01, 0x05])
-        blob.append(contentsOf: repeatElement(UInt8(0x00), count: 100))
+        // Version and length are right but the byte at offset 1 is not 0x04.
+        var blob = Data([SecureEnclaveWrap.currentVersion, 0x05])
+        blob.append(contentsOf: repeatElement(UInt8(0x00), count: 2000))
         do {
             _ = try SecureEnclaveWrap.unwrap(
                 blob: blob,
@@ -265,6 +271,163 @@ final class SecureEnclaveWrapTests: XCTestCase {
         }
     }
 
+    // MARK: - Seal / open with a software key (no SE, no prompt)
+
+    private func open(
+        _ blob: Data, fingerprint: String = "fpr", with key: MLKEM1024.PrivateKey
+    ) throws -> [UInt8] {
+        byteArray(of: try SecureEnclaveWrap.open(
+            SecureEnclaveWrap.parse(blob), fingerprint: fingerprint, sePublic: key.publicKey,
+            decapsulate: { try key.decapsulate($0) }
+        ))
+    }
+
+    private func assertThrows(
+        _ expected: SecureEnclaveWrapError, line: UInt = #line, _ body: () throws -> Void
+    ) {
+        XCTAssertThrowsError(try body(), line: line) {
+            XCTAssertEqual($0 as? SecureEnclaveWrapError, expected, line: line)
+        }
+    }
+
+    func testSealOpenRoundTrip() throws {
+        let key = try MLKEM1024.PrivateKey()
+        for text in ["x", "correct horse battery staple"] {
+            let blob = try SecureEnclaveWrap.seal(
+                passphrase: bytesOf(text), fingerprint: "FPR", to: key.publicKey
+            )
+            XCTAssertTrue(SecureEnclaveWrap.isWrapped(blob))
+            XCTAssertEqual(try open(blob, with: key), Array(text.utf8))
+        }
+    }
+
+    func testOpenRejectsWrongKeyWrongFingerprintAndTampering() throws {
+        let key = try MLKEM1024.PrivateKey()
+        let blob = try SecureEnclaveWrap.seal(
+            passphrase: bytesOf("hunter2"), fingerprint: "fpr", to: key.publicKey
+        )
+        var tamperedTag = blob
+        tamperedTag[tamperedTag.count - 1] ^= 1
+        // Offset 2 is inside the ML-KEM ciphertext, which decapsulates without an error.
+        var tamperedKey = blob
+        tamperedKey[2] ^= 1
+
+        assertThrows(.authenticationFailed) { _ = try open(blob, with: MLKEM1024.PrivateKey()) }
+        assertThrows(.authenticationFailed) { _ = try open(blob, fingerprint: "other", with: key) }
+        assertThrows(.authenticationFailed) { _ = try open(tamperedTag, with: key) }
+        assertThrows(.authenticationFailed) { _ = try open(tamperedKey, with: key) }
+    }
+
+    /// A blob built outside this code base from the layout documented in SecureEnclaveWrap.swift.
+    /// Saved passphrases on users' Macs look like this. If this test fails, they can no longer be
+    /// opened: restore the format, or bump `currentVersion`. Do not regenerate the blob.
+    func testOpensABlobInTheReleasedFormat() throws {
+        let key = try MLKEM1024.PrivateKey(seedRepresentation: Data(0..<64), publicKey: nil)
+        let blob = try XCTUnwrap(
+            Data(base64Encoded: Self.releasedBlob, options: .ignoreUnknownCharacters))
+        let opened = try open(
+            blob, fingerprint: "00112233445566778899AABBCCDDEEFF00112233", with: key)
+        XCTAssertEqual(opened, Array("made-up test passphrase".utf8))
+    }
+
+    func testSealingTwiceSharesNoSecretOrNonce() throws {
+        let key = try MLKEM1024.PrivateKey()
+        let parts = try (0..<2).map { _ in
+            try SecureEnclaveWrap.parse(SecureEnclaveWrap.seal(
+                passphrase: bytesOf("hunter2"), fingerprint: "fpr", to: key.publicKey
+            ))
+        }
+        XCTAssertNotEqual(parts[0].encapsulated, parts[1].encapsulated)
+        XCTAssertNotEqual(Data(parts[0].sealed.nonce), Data(parts[1].sealed.nonce))
+    }
+
+    func testOpenRejectsEveryAlteredByteAndEveryWrongLength() throws {
+        let key = try MLKEM1024.PrivateKey()
+        let blob = try SecureEnclaveWrap.seal(
+            passphrase: bytesOf("hunter2"), fingerprint: "fpr", to: key.publicKey
+        )
+        for offset in blob.indices {
+            var altered = blob
+            altered[offset] ^= 1
+            XCTAssertThrowsError(try open(altered, with: key), "altered byte \(offset)")
+        }
+        for length in 0..<blob.count {
+            XCTAssertThrowsError(try open(blob.prefix(length), with: key), "length \(length)")
+        }
+        XCTAssertThrowsError(try open(blob + [0], with: key), "one byte too long")
+    }
+
+    /// `SecureBytes(copying:)` traps on empty input, so neither side may let one through.
+    func testEmptyPassphraseIsRejected() throws {
+        let key = try MLKEM1024.PrivateKey()
+        assertThrows(.sealedBoxFailed("empty passphrase")) {
+            _ = try SecureEnclaveWrap.seal(
+                passphrase: SecureBytes(capacity: 1), fingerprint: "fpr", to: key.publicKey
+            )
+        }
+        let blob = try SecureEnclaveWrap.seal(
+            passphrase: bytesOf("x"), fingerprint: "fpr", to: key.publicKey
+        )
+        assertThrows(.malformedBlob) { _ = try SecureEnclaveWrap.parse(blob.dropLast()) }
+    }
+
+    func testCancelledAuthenticationIsNotReportedAsABadBlob() throws {
+        let key = try MLKEM1024.PrivateKey()
+        let blob = try SecureEnclaveWrap.seal(
+            passphrase: bytesOf("hunter2"), fingerprint: "fpr", to: key.publicKey
+        )
+        func openFailing(with error: any Error) throws {
+            _ = try SecureEnclaveWrap.open(
+                SecureEnclaveWrap.parse(blob), fingerprint: "fpr", sePublic: key.publicKey,
+                decapsulate: { _ in throw error }
+            )
+        }
+        assertThrows(.userNotAuthenticated) { try openFailing(with: LAError(.userCancel)) }
+        // -1009: the enclave refuses the key itself, which no retry can fix.
+        assertThrows(.authenticationFailed) {
+            try openFailing(with: NSError(domain: LAError.errorDomain, code: -1009))
+        }
+    }
+
+    // MARK: - SE key usability (SE required; UI disabled, so no prompt)
+
+    /// The enclave must answer "authentication needed", not "operation not allowed". The latter
+    /// means the key lacks `.privateKeyUsage` and can never unwrap anything.
+    func testWrapKeyIsUsableUnderEveryPolicy() throws {
+        try skipIfNoSE()
+        guard unsafe LAContext().canEvaluatePolicy(
+            .deviceOwnerAuthenticationWithBiometrics, error: nil
+        ) else {
+            throw XCTSkip("no enrolled biometrics on this host")
+        }
+        for biometry in KeyPolicy.BiometryRequirement.allCases {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            let generated = try SecureEnclaveWrap.generateWrapKey(policy: KeyPolicy(biometry: biometry))
+            let key = try SecureEnclave.MLKEM1024.PrivateKey(
+                dataRepresentation: generated.dataRepresentation, authenticationContext: context
+            )
+            let encapsulated = try generated.publicKey.encapsulate().encapsulated
+            XCTAssertThrowsError(try key.decapsulate(encapsulated)) {
+                XCTAssertEqual(($0 as? LAError)?.code, .notInteractive, "\(biometry): \($0)")
+            }
+        }
+    }
+
+    /// Full round trip through the enclave with a key that has no user-presence gate.
+    func testSealOpenRoundTripWithUngatedEnclaveKey() throws {
+        try skipIfNoSE()
+        let key = try SecureEnclave.MLKEM1024.PrivateKey()
+        let blob = try SecureEnclaveWrap.seal(
+            passphrase: bytesOf("hunter2"), fingerprint: "fpr", to: key.publicKey
+        )
+        let opened = try SecureEnclaveWrap.open(
+            SecureEnclaveWrap.parse(blob), fingerprint: "fpr", sePublic: key.publicKey,
+            decapsulate: { try key.decapsulate($0) }
+        )
+        XCTAssertEqual(byteArray(of: opened), Array("hunter2".utf8))
+    }
+
     // MARK: - Round trip (SE hardware required)
 
     @MainActor
@@ -297,7 +460,7 @@ final class SecureEnclaveWrapTests: XCTestCase {
     }
 
     @MainActor
-    func testReWrapProducesDifferentBlobsButSamePlaintext() throws {
+    func testReWrapReplacesTheSEKey() throws {
         try skipUnlessSERunEnabled()
         let store = keychainHandleStore()
         let fpr = "re-wrap-\(UUID().uuidString)"
@@ -317,15 +480,15 @@ final class SecureEnclaveWrapTests: XCTestCase {
             policy: policy,
             store: store
         )
-        // Same SE key, different ephemerals → different blobs.
-        XCTAssertNotEqual(blob1, blob2)
-
-        // Both round-trip to the same plaintext.
+        // Each wrap generates a new SE key, so only the latest blob opens.
         let context = LAContext()
-        let u1 = try SecureEnclaveWrap.unwrap(blob: blob1, fingerprint: fpr, context: context, store: store)
         let u2 = try SecureEnclaveWrap.unwrap(blob: blob2, fingerprint: fpr, context: context, store: store)
-        XCTAssertEqual(byteArray(of: u1), Array(plaintext.utf8))
         XCTAssertEqual(byteArray(of: u2), Array(plaintext.utf8))
+        assertThrows(.authenticationFailed) {
+            _ = try SecureEnclaveWrap.unwrap(
+                blob: blob1, fingerprint: fpr, context: context, store: store
+            )
+        }
 
         SecureEnclaveWrap.deleteWrapKey(fingerprint: fpr, store: store)
     }
@@ -352,14 +515,14 @@ final class SecureEnclaveWrapTests: XCTestCase {
         }
 
         // Seal under A, then relocate A's handle into B's slot so the SE
-        // ECDH and HKDF steps succeed — only the AAD differs.
+        // decapsulation and HKDF steps succeed — only the AAD differs.
         let blob = try SecureEnclaveWrap.wrap(
             passphrase: payload, fingerprint: fprA, policy: policy, store: store
         )
         guard let aHandle = store.loadDataRepresentation(fingerprint: fprA) else {
             return XCTFail("expected a stored handle for fingerprint A")
         }
-        store.store(dataRepresentation: aHandle, fingerprint: fprB)
+        try store.store(dataRepresentation: aHandle, fingerprint: fprB)
 
         let context = LAContext()
         // Sanity: A still round-trips with its own AAD.
@@ -398,7 +561,7 @@ final class SecureEnclaveWrapTests: XCTestCase {
         )
         // Overwrite the stored handle with garbage that the SE will reject
         // at PrivateKey(dataRepresentation:) decode time.
-        store.store(dataRepresentation: Data(repeating: 0xFF, count: 32), fingerprint: fpr)
+        try store.store(dataRepresentation: Data(repeating: 0xFF, count: 32), fingerprint: fpr)
 
         let context = LAContext()
         do {
@@ -412,6 +575,38 @@ final class SecureEnclaveWrapTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    private static let releasedBlob = """
+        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
+        vmws+ZruOgRzRNj9orkAyK+DqB5y1rndDQ==
+        """
 
     private func bytesOf(_ s: String) -> SecureBytes {
         SecureBytes(Array(s.utf8))

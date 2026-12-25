@@ -142,8 +142,9 @@ final class AuthenticatorTests: XCTestCase {
     }
 
     @MainActor
-    func testMakeContextSetsReuseDuration() {
+    func testMakeContextDoesNotAcceptARecentDeviceUnlock() {
+        // Non-zero would let a Touch ID unlock of the Mac release a passphrase with no prompt.
         let context = Authenticator.makeContext(reason: "x")
-        XCTAssertEqual(context.touchIDAuthenticationAllowableReuseDuration, 10)
+        XCTAssertEqual(context.touchIDAuthenticationAllowableReuseDuration, 0)
     }
 }

@@ -201,10 +201,8 @@ public struct KeychainStore: Sendable {
     /// `context`: optional pre-configured `LAContext` carrying a
     /// `SETDESC`-derived `localizedReason`. When non-nil it is passed as
     /// `kSecUseAuthenticationContext` so the Touch ID sheet displays the
-    /// caller-supplied reason instead of the system default. Reusing the
-    /// same context across multiple Sec* calls within
-    /// `touchIDAuthenticationAllowableReuseDuration` (10 s) avoids a
-    /// second prompt for follow-up SE ECDH operations in Tier 3.
+    /// caller-supplied reason instead of the system default. The same
+    /// context is then used for the SE unwrap, to avoid a second prompt.
     public func lookup(
         fingerprint: String,
         policy: KeyPolicy? = nil,
@@ -304,7 +302,7 @@ public struct KeychainStore: Sendable {
         return nil
     }
 
-    /// Inspect the version byte / X9.63 marker on a freshly-read keychain
+    /// Inspect the version and marker bytes on a freshly-read keychain
     /// payload. Wrapped → unwrap via SE. Otherwise → return as-is
     /// (legacy pinentry-mac / pre-Tier-3 entry; left intact until the
     /// next store cycle re-wraps).
@@ -317,17 +315,9 @@ public struct KeychainStore: Sendable {
         fingerprint: String,
         context: LAContext?
     ) throws -> SecureBytes? {
-        // No SE configured or available → never attempt to unwrap.
-        // The bytes are either a legacy unwrapped passphrase or a
-        // wrapped blob from a previous build with SE that we now have
-        // no way to read. In the latter case we surface as-is; the
-        // gpg-agent will deem it incorrect and re-prompt, after which
-        // the next store overwrites with the new (non-wrapped) layout.
-        guard useSecureEnclaveWrap && SecureEnclaveWrap.isAvailable else {
-            return bytes
-        }
-        let isWrapped = SecureEnclaveWrap.isWrapped(bytes)
-        guard isWrapped else { return bytes }
+        // Wrapping is only disabled by tests, which then read the raw row.
+        guard useSecureEnclaveWrap else { return bytes }
+        guard SecureEnclaveWrap.isWrapped(bytes) else { return bytes }
 
         // Build a context if the caller did not supply one. Bare default
         // reason; the AssuanLoop normally supplies a SETDESC-derived
@@ -343,6 +333,11 @@ public struct KeychainStore: Sendable {
                 context: ctx,
                 store: seWrapStore
             )
+        } catch SecureEnclaveWrapError.enclaveUnavailable,
+                SecureEnclaveWrapError.userNotAuthenticated {
+            // The entry is intact but cannot be opened right now. Keep it, and never pass the
+            // wrapped bytes to gpg-agent as if they were the passphrase.
+            return nil
         } catch SecureEnclaveWrapError.keyHandleDecodeFailed {
             // SL-5: the wrap-key HANDLE was rejected by the SE
             // (corrupt bytes, foreign-SE handle, re-enrollment). The
@@ -401,18 +396,10 @@ public struct KeychainStore: Sendable {
         // confidentiality boundary in that mode).
         if useSecureEnclaveWrap && SecureEnclaveWrap.isAvailable {
             do {
-                let wrapped = try SecureEnclaveWrap.wrap(
-                    passphrase: passphrase,
-                    fingerprint: fingerprint,
-                    policy: resolvedPolicy,
-                    store: seWrapStore
-                )
-                let wrappedSecure = SecureBytes(Array(wrapped))
-                try rawStore(
+                try storeWrapped(
                     fingerprint: fingerprint,
                     label: label,
-                    passphrase: wrappedSecure,
-                    dataProtection: useDataProtectionKeychain,
+                    passphrase: passphrase,
                     policy: resolvedPolicy
                 )
                 return
@@ -420,6 +407,12 @@ public struct KeychainStore: Sendable {
                 // Race: isAvailable returned true but generation failed.
                 // Fall through to legacy storage and surface the downgrade.
                 recordSecureEnclaveDowngrade(reason: "enclave unavailable at write")
+            } catch SecureEnclaveWrapError.handleStoreFailed(let status) {
+                // Same keychain, same failure modes as the entry itself: report a missing
+                // entitlement as the degraded posture, and never save an unreadable blob.
+                try translateWriteStatus(
+                    status, dataProtection: useDataProtectionKeychain, op: "wrap-key"
+                )
             }
         } else if useSecureEnclaveWrap {
             // SE wrap requested but the chip is absent (pre-T2 Intel).
@@ -436,6 +429,52 @@ public struct KeychainStore: Sendable {
         )
     }
 
+    /// Wrap `passphrase` under a new Secure Enclave key and write the blob.
+    ///
+    /// The key is saved before the blob. If writing the blob fails, any earlier entry is still
+    /// in the keychain, so its key is put back: without it that entry could never be opened.
+    private func storeWrapped(
+        fingerprint: String,
+        label: String?,
+        passphrase: SecureBytes,
+        policy: KeyPolicy
+    ) throws {
+        let previousKey = seWrapStore.loadDataRepresentation(fingerprint: fingerprint)
+        let wrapped = try SecureEnclaveWrap.wrap(
+            passphrase: passphrase,
+            fingerprint: fingerprint,
+            policy: policy,
+            store: seWrapStore
+        )
+        do {
+            try rawStore(
+                fingerprint: fingerprint,
+                label: label,
+                passphrase: SecureBytes(Array(wrapped)),
+                dataProtection: useDataProtectionKeychain,
+                policy: policy
+            )
+        } catch {
+            restoreWrapKey(previousKey, fingerprint: fingerprint)
+            throw error
+        }
+    }
+
+    /// Undo a wrap-key replacement. Failure is only logged, so that the caller can report the
+    /// write error that led here.
+    private func restoreWrapKey(_ previousKey: Data?, fingerprint: String) {
+        guard let previousKey else {
+            seWrapStore.remove(fingerprint: fingerprint)
+            return
+        }
+        do {
+            try seWrapStore.store(dataRepresentation: previousKey, fingerprint: fingerprint)
+        } catch {
+            keychainLogger.error(
+                "previous wrap key not restored: \(String(describing: error), privacy: .public)")
+        }
+    }
+
     /// Policy applied when the caller does not provide one. Always the
     /// legacy default so callers that have not adopted the policy API
     /// see byte-identical keychain entries to the pre-Tier-2 build.
@@ -450,14 +489,13 @@ public struct KeychainStore: Sendable {
     /// synchronizable / ACL-locked entries that decline the delete are
     /// tolerated; idempotent clear is the contract).
     public func clear(fingerprint: String) throws {
+        // Drop the SE wrap key first: without it the blob cannot be decrypted, even if
+        // deleting the row below fails. Safe to call when no SE key exists.
+        SecureEnclaveWrap.deleteWrapKey(fingerprint: fingerprint, store: seWrapStore)
         try rawClear(fingerprint: fingerprint, dataProtection: useDataProtectionKeychain)
         if useDataProtectionKeychain {
             try? rawClear(fingerprint: fingerprint, dataProtection: false)
         }
-        // Always drop the per-fingerprint SE wrap key on clear so a
-        // re-cache generates a fresh key. Idempotent; safe to call
-        // when no SE key exists.
-        SecureEnclaveWrap.deleteWrapKey(fingerprint: fingerprint, store: seWrapStore)
     }
 
     // MARK: - Internal raw operations (one specific backend per call)
@@ -838,11 +876,14 @@ public struct KeychainStore: Sendable {
         dataProtection: Bool
     ) throws {
         var query = baseQuery(fingerprint: fingerprint, dataProtection: dataProtection)
-        // Mirror rawLookup: clearing must not block on an ACL prompt.
-        // CLEARPASSPHRASE arrives mid-Assuan-session and we must respond
-        // OK promptly. If the entry is ACL-locked we treat it as already
-        // gone (idempotent semantics).
-        query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUISkip
+        // Clearing must not block on an ACL prompt: CLEARPASSPHRASE arrives
+        // mid-Assuan-session and we must respond OK promptly. Only the legacy
+        // keychain can prompt here. The data-protection keychain never does
+        // (our access controls allow delete unconditionally), and it rejects
+        // this key in SecItemDelete with errSecParam, deleting nothing.
+        if !dataProtection {
+            query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUISkip
+        }
 
         var status = OSStatus(errSecSuccess)
         var attempts = 0
