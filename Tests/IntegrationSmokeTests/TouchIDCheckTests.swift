@@ -15,7 +15,8 @@ final class TouchIDCheckTests: XCTestCase {
         .appendingPathComponent("scripts/check-touch-id.sh")
 
     /// Speaks enough Assuan for the script. `FAULT` picks what goes wrong; the saved
-    /// passphrase lives in the file `ENTRY`.
+    /// passphrase lives in the file `ENTRY`. `ENTRY.prompts` gets a line for each Touch ID
+    /// request, and the question is answered from it, as a person would.
     private static let standIn = """
         #!/bin/bash
         [ "$FAULT" = crash ] && exit 137
@@ -23,7 +24,11 @@ final class TouchIDCheckTests: XCTestCase {
         while read -r command argument; do
           case "$command" in
           GETPIN)
-            if [ -f "$ENTRY" ]; then
+            [ -f "$ENTRY" ] && [ "$FAULT" != unprompted ] && echo >>"$ENTRY.prompts"
+            if [ "$FAULT" = hidden ] && [[ "$description" == Checking* ]]; then
+              echo "ERR 83886142 Timeout"
+              continue
+            elif [ -f "$ENTRY" ]; then
               echo "S PASSWORD_FROM_CACHE"
               if [ "$FAULT" = altered ]; then echo "D other"; else echo "D $(cat "$ENTRY")"; fi
             elif [[ "$description" == TEST* ]] && [ "$FAULT" != cancelled ]; then
@@ -36,10 +41,11 @@ final class TouchIDCheckTests: XCTestCase {
             ;;
           SETDESC) description="$argument" ;;
           CLEARPASSPHRASE)
-            [[ "$argument" == n/* ]] && [ "$FAULT" != undeleted ] && rm -f "$ENTRY"
+            [[ "$argument" == n/* && "$FAULT" != undeleted && "$FAULT" != hidden ]] &&
+              rm -f "$ENTRY"
             ;;
           CONFIRM)
-            if [ "$FAULT" = unprompted ]; then
+            if [ "$(cat "$ENTRY.prompts" 2>/dev/null | wc -l)" -ne 2 ]; then
               echo "ERR 83886179 Operation cancelled"
               continue
             fi
@@ -115,17 +121,20 @@ final class TouchIDCheckTests: XCTestCase {
             "cancelled": "no passphrase was entered",
             "unsaved": "read 1 did not use the keychain",
             "altered": "read 1 returned a different passphrase",
-            "unprompted": "Touch ID was not requested once for each read",
+            "unprompted": "Touch ID was not requested exactly twice",
             "undeleted": "the entry was still there after it was deleted",
+            // The delete fails, and the user cancels the Touch ID request that follows.
+            "hidden": "Touch ID was not requested exactly twice",
         ]
         for (fault, message) in faults {
             let result = try check(fault: fault)
             XCTAssertEqual(result.status, 1, "\(fault): \(result.output)")
             XCTAssertTrue(result.output.contains("FAIL: \(message)"), "\(fault): \(result.output)")
-            if fault != "undeleted" {
+            if !["undeleted", "hidden"].contains(fault) {
                 XCTAssertFalse(FileManager.default.fileExists(atPath: entry.path), fault)
             }
             try? FileManager.default.removeItem(at: entry)
+            try? FileManager.default.removeItem(at: entry.appendingPathExtension("prompts"))
         }
     }
 

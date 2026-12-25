@@ -76,16 +76,20 @@ echo "touch-id: 2/4 read it back twice: approve Touch ID each time"
 read_back 1
 read_back 2
 
-echo "touch-id: 3/4 answer the question in the dialog"
-reply="$(assuan "SETTIMEOUT 180" "SETOK Yes" "SETCANCEL No" \
-  "SETDESC Did macOS ask for Touch ID exactly twice, once for each read?" \
-  CONFIRM)" || fail "the app stopped during the question"
-if grep -q '^ERR' <<<"$reply"; then fail "Touch ID was not requested once for each read"; fi
-
-echo "touch-id: 4/4 delete: a window opens and closes by itself"
+echo "touch-id: 3/4 delete: a window opens and closes by itself"
 delete_entry || fail "the app stopped during the delete"
 reply="$(get_pin 3 "Checking that the test entry is gone. This window closes by itself.")" ||
   fail "the app stopped after the delete"
 if from_keychain "$reply"; then fail "the entry was still there after it was deleted"; fi
+
+# Asked last: if the delete failed and the user cancelled the Touch ID request that
+# followed, the replies look the same as for a deleted entry. Only the user can tell.
+echo "touch-id: 4/4 answer the question in the dialog"
+reply="$(assuan "SETTIMEOUT 180" "SETOK Yes" "SETCANCEL No" \
+  "SETDESC Did macOS ask for Touch ID exactly twice, once for each read?" \
+  CONFIRM)" || fail "the app stopped during the question"
+if grep -q '^ERR' <<<"$reply"; then
+  fail "Touch ID was not requested exactly twice. A third request means the delete failed."
+fi
 
 echo "touch-id: PASS ($APP)"
