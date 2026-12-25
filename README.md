@@ -58,6 +58,7 @@ export SSH_SK_PROVIDER=/usr/lib/ssh-keychain.dylib   # shell profile
 make build                                           # build/pinentry-darwin.app
 make test
 make release SIGNER_NAME="<name>" VERSION=<version>  # sign, notarize, pkg, tarball
+make check-touch-id                                  # test Keychain and Touch ID on the signed app
 ```
 
 Requires Swift 6.2+ and the macOS 26 SDK. `make release` also needs a Developer ID and a `notarytool` keychain profile (`xcrun notarytool store-credentials`).
