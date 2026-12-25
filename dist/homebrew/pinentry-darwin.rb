@@ -3,11 +3,11 @@
 #
 # Homebrew formula for pinentry-darwin.
 #
-# Place this file in a tap repository (e.g. github.com/whitworth-org/homebrew-tap)
-# at Formula/pinentry-darwin.rb, then:
+# After each release, copy this file to Formula/pinentry-darwin.rb in
+# github.com/whitworth-org/homebrew-tap. Users install it by its full name,
+# because Homebrew refuses short names from taps they have not trusted:
 #
-#   brew tap whitworth-org/tap
-#   brew install pinentry-darwin
+#   brew install whitworth-org/tap/pinentry-darwin
 #
 # Two install modes:
 #   * Bottle (default once releases are published): downloads the notarized
@@ -20,14 +20,14 @@ class PinentryDarwin < Formula
   desc "Modern Swift 6 / SwiftUI replacement for pinentry-mac"
   homepage "https://github.com/whitworth-org/pinentry-darwin"
   license "MIT"
-  version "1.2.3"
+  version "1.4.0"
 
   # The URL/sha256 pair is updated per release; the sha256 is the hash of
   # the notarized tarball published in the release's sha256sums.txt.
   on_macos do
     on_arm do
       url "https://github.com/whitworth-org/pinentry-darwin/releases/download/v#{version}/pinentry-darwin-#{version}-arm64.tar.gz"
-      sha256 "23185f1ed359bec41bcfed1bcb8b068263e718946f3e0e5318f679962a8575ce"
+      sha256 "c7223b14cf3a4a9bff287fbdc09e03142cf0a759061a2d8c0c8b30100cfb8204"
     end
     on_intel do
       odie "pinentry-darwin currently ships arm64-only. Build from source on Intel: brew install --build-from-source pinentry-darwin"
@@ -44,14 +44,12 @@ class PinentryDarwin < Formula
   def install
     if build.head?
       system "make", "build"
-      app_src = buildpath/"build/pinentry-darwin.app"
+      prefix.install "build/pinentry-darwin.app"
     else
-      # Bottled tarball ships the notarized .app at its top level.
-      app_src = buildpath/"pinentry-darwin.app"
+      # The .app is the tarball's only top-level folder, so Homebrew has already
+      # changed into it.
+      (prefix/"pinentry-darwin.app").install "Contents"
     end
-
-    # Drop the .app where Spotlight / LaunchServices can find it.
-    prefix.install app_src => "pinentry-darwin.app"
 
     # Symlink the binary onto PATH for gpg-agent.conf.
     bin.install_symlink prefix/"pinentry-darwin.app/Contents/MacOS/pinentry-darwin"
