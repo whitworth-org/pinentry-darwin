@@ -60,7 +60,7 @@ PKG_SIGNED      := $(BUILD_DIR)/$(APP_NAME)-$(VERSION).pkg
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build debug test integration-check audit audit-release check-signing check-formula sign notarize pkg tarball release clean icon
+.PHONY: help build debug test integration-check check-touch-id audit audit-release check-signing check-formula sign notarize pkg tarball release clean icon
 
 # --- Targets -----------------------------------------------------------------
 
@@ -71,6 +71,7 @@ help:
 	@echo "  debug           swift build (debug, no bundle)"
 	@echo "  test            swift test (includes the Assuan smoke test)"
 	@echo "  integration-check spawn a real gpg-agent against the binary, probe non-interactively"
+	@echo "  check-touch-id  save, read and delete a test passphrase with a signed app (interactive)"
 	@echo "  audit           static-audit the built .app bundle (Mach-O, plist, entitlements)"
 	@echo "  audit-release   like audit, plus require Developer ID, notarization and profile"
 	@echo "  check-signing   verify Developer ID identity for Team $(TEAM_ID)"
@@ -128,6 +129,11 @@ test:
 
 integration-check: build
 	scripts/integration-gpg-agent.sh --check
+
+# Does not depend on `build`, which would replace the signed binary. Check an
+# installed release with APP=/Applications/pinentry-darwin.app.
+check-touch-id:
+	scripts/check-touch-id.sh "$(or $(APP),$(APP_BUNDLE))"
 
 audit: build
 	swift run audit-bundle $(APP_BUNDLE)
