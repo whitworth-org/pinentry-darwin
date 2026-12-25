@@ -44,14 +44,12 @@ class PinentryDarwin < Formula
   def install
     if build.head?
       system "make", "build"
-      app_src = buildpath/"build/pinentry-darwin.app"
+      prefix.install "build/pinentry-darwin.app"
     else
-      # Bottled tarball ships the notarized .app at its top level.
-      app_src = buildpath/"pinentry-darwin.app"
+      # The .app is the tarball's only top-level folder, so Homebrew has already
+      # changed into it.
+      (prefix/"pinentry-darwin.app").install "Contents"
     end
-
-    # Drop the .app where Spotlight / LaunchServices can find it.
-    prefix.install app_src => "pinentry-darwin.app"
 
     # Symlink the binary onto PATH for gpg-agent.conf.
     bin.install_symlink prefix/"pinentry-darwin.app/Contents/MacOS/pinentry-darwin"
