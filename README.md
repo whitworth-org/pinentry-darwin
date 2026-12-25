@@ -35,9 +35,9 @@ The dialog needs a window session, so it cannot prompt over plain SSH.
 
 ## Saved passphrases
 
-**Save in Keychain** is ticked by default. Reading a saved passphrase requires Touch ID or your login password.
+**Save in Keychain** is ticked by default. Reading back a passphrase saved this way requires Touch ID or your login password.
 
-Each passphrase is encrypted with AES-256-GCM under its own ML-KEM-1024 key in the Secure Enclave, so only the Mac that saved it can read it.
+Each one is encrypted with AES-256-GCM under its own ML-KEM-1024 key in the Secure Enclave, so only the Mac that saved it can read it.
 
 Run `pinentry-darwin --preferences` to turn saving off, or to set the authentication and expiry for each key.
 
@@ -54,7 +54,7 @@ export SSH_SK_PROVIDER=/usr/lib/ssh-keychain.dylib
 ## Compatibility
 
 - Works with `gpg-agent` 2.4 and later.
-- `pinentry-mac` Keychain entries are read in place, with no migration.
+- `pinentry-mac` Keychain entries are read in place, with no migration. They keep their original Keychain protection, without the Touch ID check or Secure Enclave encryption.
 - The `org.gpgtools.common` defaults `UseKeychain`, `DisableKeychain` and `ShowPassphrase` apply until you change the matching setting.
 - `SETGENPIN`, terminal prompts and languages other than English are not supported.
 
