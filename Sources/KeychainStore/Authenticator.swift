@@ -17,11 +17,9 @@
 // `kSecUseAuthenticationContext`, which causes the same Touch ID sheet
 // to display our reason instead of the system default.
 //
-// Reuse contract (Tier 3): a single `LAContext` instance survives ONE
-// successful authentication and may be reused for follow-up Secure-Enclave
-// ECDH operations within a short window. AssuanLoop creates one context
-// per GETPIN and passes it to both `KeychainStore.lookup` and the future
-// `SecureEnclaveWrap.unwrap` call so the user sees one prompt, not two.
+// Reuse contract: AssuanLoop creates one `LAContext` per GETPIN and passes
+// it to both the keychain read and the Secure Enclave unwrap, so that one
+// authentication covers both. The context is never shared between requests.
 
 import Foundation
 public import LocalAuthentication
@@ -111,7 +109,7 @@ public struct Authenticator: Sendable {
     }
 
     /// Build an `LAContext` configured for a single use of `.userPresence`
-    /// / `.biometry*` -gated keychain unlock or Secure Enclave ECDH.
+    /// / `.biometry*` -gated keychain unlock or Secure Enclave unwrap.
     ///
     /// `reason` is the sanitized description from `Authenticator.sanitize`.
     /// Pass nil to use the system default reason (matches pre-Tier-2
@@ -123,12 +121,9 @@ public struct Authenticator: Sendable {
         if let reason, !reason.isEmpty {
             context.localizedReason = reason
         }
-        // Reuse window: a successful authentication remains valid for
-        // 10 seconds across multiple Sec* calls that pass the same
-        // context. Long enough to cover a keychain lookup followed by a
-        // Secure Enclave ECDH within the same GETPIN; short enough that
-        // an idle context cannot silently authorise a later operation.
-        context.touchIDAuthenticationAllowableReuseDuration = 10
+        // `touchIDAuthenticationAllowableReuseDuration` stays at its default of 0. It does not
+        // control reuse of this context: it lets a recent Touch ID *device unlock* satisfy the
+        // check, which would release a passphrase without showing the user any prompt.
         // Default behaviour: surface the sheet on demand. We do NOT set
         // interactionNotAllowed = true here; the legacy migration probe
         // sets `kSecUseAuthenticationUISkip` at the query level instead,

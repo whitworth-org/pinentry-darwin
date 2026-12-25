@@ -93,6 +93,15 @@ jobs:
           set -euo pipefail
           swift test --parallel
 
+      - name: Keychain tests
+        # Off by default because they write test entries to the login
+        # keychain. Not parallel, so the log shows which tests were skipped.
+        env:
+          PINENTRY_DARWIN_RUN_KEYCHAIN_TESTS: "1"
+        run: |
+          set -euo pipefail
+          swift test --filter KeychainStoreTests
+
       - name: Swift build (release)
         run: |
           set -euo pipefail

@@ -196,6 +196,19 @@ final class KeychainStoreTests: XCTestCase {
         XCTAssertEqual(read(legacyStill!), secret)
     }
 
+    // MARK: - Data-protection delete
+
+    /// Runs without the keychain opt-in: it only deletes entries that do not exist. The query is
+    /// validated before the entitlement check, so an ad-hoc-signed test binary still exercises it.
+    func testClearIssuesAValidDataProtectionDelete() {
+        let unique = UUID().uuidString
+        let handleStore = SEWrapKeyStore(service: "GnuPG-SEWrap-test-\(unique)")
+        let store = KeychainStore(service: "GnuPG-clear-test-\(unique)", seWrapStore: handleStore)
+
+        XCTAssertNoThrow(try store.clear(fingerprint: "fingerprint-\(unique)"))
+        XCTAssertNotEqual(handleStore.remove(fingerprint: "fingerprint-\(unique)"), errSecParam)
+    }
+
     // MARK: - SL-5: corrupt SE handle must not delete the keychain row
 
     private func skipUnlessSERunEnabled() throws {
@@ -243,7 +256,7 @@ final class KeychainStoreTests: XCTestCase {
 
         // Corrupt the SE handle so PrivateKey(dataRepresentation:) rejects
         // it at decode time.
-        handleStore.store(dataRepresentation: Data(repeating: 0xFF, count: 32), fingerprint: fpr)
+        try handleStore.store(dataRepresentation: Data(repeating: 0xFF, count: 32), fingerprint: fpr)
 
         // Lookup must be a cache miss (nil) ...
         let context = LAContext()
@@ -261,6 +274,90 @@ final class KeychainStoreTests: XCTestCase {
         )
         let raw = try rawReader.lookup(fingerprint: fpr)
         XCTAssertNotNil(raw, "handle-decode failure must NOT delete the keychain row")
+    }
+
+    // MARK: - SE wrap through the store (UI disabled, so no prompt)
+
+    /// Cancelling Touch ID must not destroy the saved entry or hand its ciphertext to the caller,
+    /// and every save must replace the SE key so that a changed policy takes effect.
+    func testUncompletedAuthenticationKeepsEntryAndEachStoreReplacesTheKey() throws {
+        try skipIfDisabled()
+        guard SecureEnclaveWrap.isAvailable else { throw XCTSkip("no Secure Enclave") }
+
+        let unique = UUID().uuidString
+        let service = "GnuPG-cancel-test-\(unique)"
+        let fpr = "fingerprint-\(unique)"
+        let handles = SEWrapKeyStore(
+            service: "GnuPG-SEWrap-test-\(unique)", useDataProtectionKeychain: false
+        )
+        let store = KeychainStore(
+            service: service, useDataProtectionKeychain: false, seWrapStore: handles
+        )
+        let rawReader = KeychainStore(
+            service: service, useDataProtectionKeychain: false, useSecureEnclaveWrap: false
+        )
+        defer { try? store.clear(fingerprint: fpr) }
+        let secret = secureBytes(Array("hunter2".utf8))
+
+        try store.store(fingerprint: fpr, label: nil, passphrase: secret)
+        let firstHandle = try XCTUnwrap(handles.loadDataRepresentation(fingerprint: fpr))
+
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        XCTAssertNil(try store.lookup(fingerprint: fpr, context: context))
+        let row = try XCTUnwrap(try rawReader.lookup(fingerprint: fpr), "entry must survive")
+        XCTAssertTrue(SecureEnclaveWrap.isWrapped(row))
+        XCTAssertEqual(handles.loadDataRepresentation(fingerprint: fpr), firstHandle)
+
+        // Not a biometry-only policy: those need an enrolled fingerprint, which CI Macs lack.
+        try store.store(
+            fingerprint: fpr, label: nil, passphrase: secret,
+            policy: KeyPolicy(biometry: .devicePasscode)
+        )
+        XCTAssertNotEqual(handles.loadDataRepresentation(fingerprint: fpr), firstHandle)
+
+        try store.clear(fingerprint: fpr)
+        XCTAssertNil(handles.loadDataRepresentation(fingerprint: fpr))
+        XCTAssertNil(try rawReader.lookup(fingerprint: fpr))
+    }
+
+    /// When the blob cannot be written, an earlier entry is still there and must keep its key.
+    /// An unsigned test binary may not write to the data-protection keychain, so saving the key
+    /// to the legacy keychain works and saving the blob fails.
+    func testFailedSaveKeepsThePreviousWrapKey() throws {
+        try skipIfDisabled()
+        guard SecureEnclaveWrap.isAvailable else { throw XCTSkip("no Secure Enclave") }
+
+        let unique = UUID().uuidString
+        let fpr = "fingerprint-\(unique)"
+        let handles = SEWrapKeyStore(
+            service: "GnuPG-SEWrap-test-\(unique)", useDataProtectionKeychain: false
+        )
+        let store = KeychainStore(
+            service: "GnuPG-failed-save-test-\(unique)", useDataProtectionKeychain: true,
+            seWrapStore: handles
+        )
+        defer { handles.remove(fingerprint: fpr) }
+        func assertSaveFails(line: UInt = #line) {
+            XCTAssertThrowsError(
+                try store.store(
+                    fingerprint: fpr, label: nil, passphrase: secureBytes(Array("new".utf8))),
+                line: line
+            ) {
+                guard case KeychainStoreError.degradedNoEntitlement = $0 else {
+                    return XCTFail("unexpected error: \($0)", line: line)
+                }
+            }
+        }
+
+        assertSaveFails()
+        XCTAssertNil(
+            handles.loadDataRepresentation(fingerprint: fpr), "no earlier key, so none may remain")
+
+        let previous = Data("previous key".utf8)
+        try handles.store(dataRepresentation: previous, fingerprint: fpr)
+        assertSaveFails()
+        XCTAssertEqual(handles.loadDataRepresentation(fingerprint: fpr), previous)
     }
 
     // MARK: - FV-2: SE-unavailable downgrade is observable

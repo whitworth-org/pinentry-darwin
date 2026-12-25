@@ -16,7 +16,8 @@
 import Foundation
 
 public struct Findings {
-    public private(set) var count: Int = 0
+    public private(set) var reasons: [String] = []
+    public var count: Int { reasons.count }
     private let stderr = FileHandle.standardError
 
     public init() {}
@@ -26,7 +27,7 @@ public struct Findings {
         if let data = line.data(using: .utf8) {
             stderr.write(data)
         }
-        count += 1
+        reasons.append(reason)
     }
 }
 

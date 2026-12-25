@@ -137,7 +137,7 @@ let package = Package(
         ),
         .testTarget(
             name: "AuditBundleTests",
-            dependencies: [],
+            dependencies: ["audit-bundle"],
             path: "Tests/AuditBundleTests",
             swiftSettings: strictSettings
         ),

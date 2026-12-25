@@ -14,12 +14,20 @@
         * W^X enforcement (mprotect RWX denied)
         * executable-page tamper protection
 
-    The single explicit entitlement here is
-        com.apple.security.get-task-allow = false
-    which forbids debugger attach via task_for_pid() from any
+    com.apple.security.get-task-allow = false forbids debugger attach via task_for_pid() from any
     other process. For a process that holds passphrases in
     SecureBytes pages, that's the difference between "live secret
     is observable" and "live secret is not observable".
+
+    com.apple.application-identifier,
+    com.apple.developer.team-identifier and keychain-access-groups
+    give the app access to the data-protection keychain, which
+    "Save in Keychain" needs. They are restricted: macOS kills the
+    process at launch unless the bundle embeds a provisioning
+    profile that authorises them. `make sign` embeds
+    App/pinentry-darwin.provisionprofile; the values here must match
+    it, and Tools/AuditBundle/Provisioning.swift checks that they do.
+    The app uses one keychain group, its own.
 
     Every weakening exception key (com.apple.security.cs.allow-jit,
     com.apple.security.cs.allow-unsigned-executable-memory,
@@ -50,5 +58,13 @@
 <dict>
     <key>com.apple.security.get-task-allow</key>
     <false/>
+    <key>com.apple.application-identifier</key>
+    <string>KHJA84J3YW.org.whitworth.pinentry-darwin</string>
+    <key>com.apple.developer.team-identifier</key>
+    <string>KHJA84J3YW</string>
+    <key>keychain-access-groups</key>
+    <array>
+        <string>KHJA84J3YW.org.whitworth.pinentry-darwin</string>
+    </array>
 </dict>
 </plist>

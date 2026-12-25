@@ -268,7 +268,7 @@ public struct PinView: View {
             if spec.allowKeychainSave && degraded {
                 StatusLine(
                     tone: .info,
-                    text: "Can't save to Keychain: this build is signed ad hoc."
+                    text: "Can't save to Keychain: this build isn't signed for it."
                 )
             }
         }
