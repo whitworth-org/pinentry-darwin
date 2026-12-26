@@ -164,9 +164,7 @@ public struct KeychainStore: Sendable {
     /// needing biometric hardware for unit tests.
     private let useSecureEnclaveWrap: Bool
 
-    /// Backing store for the per-fingerprint SE key
-    /// `dataRepresentation`. Injectable so tests can use an ephemeral
-    /// UserDefaults suite.
+    /// Separate key handles of entries saved by release 1.4.0. Injectable for tests.
     private let seWrapStore: SEWrapKeyStore
 
     public init(
@@ -307,9 +305,9 @@ public struct KeychainStore: Sendable {
     /// (legacy pinentry-mac / pre-Tier-3 entry; left intact until the
     /// next store cycle re-wraps).
     ///
-    /// Returns nil when a wrapped blob is unusable (auth failed, SE key
-    /// missing, layout malformed, version unsupported). The caller
-    /// treats nil as a cache miss so the next GETPIN re-prompts.
+    /// Returns nil, which the caller treats as a cache miss, when a wrapped
+    /// blob cannot be opened. The entry is deleted only when it can never be
+    /// opened; any failure that might not last keeps it.
     private func unwrapIfNeeded(
         bytes: SecureBytes,
         fingerprint: String,
@@ -334,31 +332,26 @@ public struct KeychainStore: Sendable {
                 store: seWrapStore
             )
         } catch SecureEnclaveWrapError.enclaveUnavailable,
-                SecureEnclaveWrapError.userNotAuthenticated {
-            // The entry is intact but cannot be opened right now. Keep it, and never pass the
+                SecureEnclaveWrapError.keyUseFailed,
+                SecureEnclaveWrapError.handleReadFailed,
+                SecureEnclaveWrapError.keyHandleDecodeFailed {
+            // The entry cannot be opened right now. Keep it and its key, and never pass the
             // wrapped bytes to gpg-agent as if they were the passphrase.
+            keychainLogger.info("saved entry could not be opened this time; keeping it")
             return nil
-        } catch SecureEnclaveWrapError.keyHandleDecodeFailed {
-            // SL-5: the wrap-key HANDLE was rejected by the SE
-            // (corrupt bytes, foreign-SE handle, re-enrollment). The
-            // user's real keychain row is intact and may still be
-            // recoverable once a fresh wrap key is generated on the next
-            // store. Drop ONLY the regenerable wrap key — do NOT delete
-            // the keychain row (the prior code path deleted the row,
-            // destroying a still-good cached entry on a handle-decode
-            // miss). Return nil so the next GETPIN re-prompts; the
-            // subsequent store re-wraps under a fresh handle.
-            keychainLogger.error("SE wrap-key handle decode failed; dropping wrap key only, keychain row preserved")
-            SecureEnclaveWrap.deleteWrapKey(fingerprint: fingerprint, store: seWrapStore)
+        } catch SecureEnclaveWrapError.unsupportedVersion(let version)
+            where version > SecureEnclaveWrap.currentVersion
+        {
+            // The newer build that saved this entry can still open it.
+            keychainLogger.info(
+                "saved entry has newer format \(version, privacy: .public); keeping it")
             return nil
         } catch SecureEnclaveWrapError.authenticationFailed,
                 SecureEnclaveWrapError.missingWrapKey,
                 SecureEnclaveWrapError.malformedBlob,
                 SecureEnclaveWrapError.unsupportedVersion {
-            // Treat any "this cached blob is unusable" failure as a
-            // cache miss and clean up so the next GETPIN re-prompts.
-            // Best-effort cleanup: failures inside `clear` are
-            // swallowed (idempotent).
+            // This blob can never be opened. Best-effort cleanup: failures
+            // inside `clear` are swallowed (idempotent).
             keychainLogger.error("SE unwrap failed; dropping stale entry")
             try? clear(fingerprint: fingerprint)
             return nil
@@ -407,12 +400,6 @@ public struct KeychainStore: Sendable {
                 // Race: isAvailable returned true but generation failed.
                 // Fall through to legacy storage and surface the downgrade.
                 recordSecureEnclaveDowngrade(reason: "enclave unavailable at write")
-            } catch SecureEnclaveWrapError.handleStoreFailed(let status) {
-                // Same keychain, same failure modes as the entry itself: report a missing
-                // entitlement as the degraded posture, and never save an unreadable blob.
-                try translateWriteStatus(
-                    status, dataProtection: useDataProtectionKeychain, op: "wrap-key"
-                )
             }
         } else if useSecureEnclaveWrap {
             // SE wrap requested but the chip is absent (pre-T2 Intel).
@@ -431,48 +418,26 @@ public struct KeychainStore: Sendable {
 
     /// Wrap `passphrase` under a new Secure Enclave key and write the blob.
     ///
-    /// The key is saved before the blob. If writing the blob fails, any earlier entry is still
-    /// in the keychain, so its key is put back: without it that entry could never be opened.
+    /// The blob carries its own key, so this single write either replaces the earlier entry or
+    /// leaves it readable.
     private func storeWrapped(
         fingerprint: String,
         label: String?,
         passphrase: SecureBytes,
         policy: KeyPolicy
     ) throws {
-        let previousKey = seWrapStore.loadDataRepresentation(fingerprint: fingerprint)
         let wrapped = try SecureEnclaveWrap.wrap(
-            passphrase: passphrase,
-            fingerprint: fingerprint,
-            policy: policy,
-            store: seWrapStore
+            passphrase: passphrase, fingerprint: fingerprint, policy: policy
         )
-        do {
-            try rawStore(
-                fingerprint: fingerprint,
-                label: label,
-                passphrase: SecureBytes(Array(wrapped)),
-                dataProtection: useDataProtectionKeychain,
-                policy: policy
-            )
-        } catch {
-            restoreWrapKey(previousKey, fingerprint: fingerprint)
-            throw error
-        }
-    }
-
-    /// Undo a wrap-key replacement. Failure is only logged, so that the caller can report the
-    /// write error that led here.
-    private func restoreWrapKey(_ previousKey: Data?, fingerprint: String) {
-        guard let previousKey else {
-            seWrapStore.remove(fingerprint: fingerprint)
-            return
-        }
-        do {
-            try seWrapStore.store(dataRepresentation: previousKey, fingerprint: fingerprint)
-        } catch {
-            keychainLogger.error(
-                "previous wrap key not restored: \(String(describing: error), privacy: .public)")
-        }
+        try rawStore(
+            fingerprint: fingerprint,
+            label: label,
+            passphrase: SecureBytes(Array(wrapped)),
+            dataProtection: useDataProtectionKeychain,
+            policy: policy
+        )
+        // Only now is the separate handle of a replaced 1.4.0 entry unused.
+        SecureEnclaveWrap.deleteWrapKey(fingerprint: fingerprint, store: seWrapStore)
     }
 
     /// Policy applied when the caller does not provide one. Always the
@@ -489,8 +454,8 @@ public struct KeychainStore: Sendable {
     /// synchronizable / ACL-locked entries that decline the delete are
     /// tolerated; idempotent clear is the contract).
     public func clear(fingerprint: String) throws {
-        // Drop the SE wrap key first: without it the blob cannot be decrypted, even if
-        // deleting the row below fails. Safe to call when no SE key exists.
+        // Drop the separate handle of a 1.4.0 entry first: without it that blob cannot be
+        // decrypted, even if deleting the row below fails.
         SecureEnclaveWrap.deleteWrapKey(fingerprint: fingerprint, store: seWrapStore)
         try rawClear(fingerprint: fingerprint, dataProtection: useDataProtectionKeychain)
         if useDataProtectionKeychain {

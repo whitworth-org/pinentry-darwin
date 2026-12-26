@@ -125,7 +125,9 @@ let package = Package(
         ),
         .testTarget(
             name: "PinentryDarwinTests",
-            dependencies: ["PinentryDarwin"],
+            dependencies: [
+                "PinentryDarwin", "AssuanProtocol", "KeychainStore", "PinentryUI", "SecureMemory",
+            ],
             path: "Tests/PinentryDarwinTests",
             swiftSettings: strictSettings
         ),
