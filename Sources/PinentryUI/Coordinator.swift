@@ -7,6 +7,7 @@
 // GETPIN/CONFIRM/MESSAGE command.
 
 import AppKit
+public import Foundation
 import SwiftUI
 public import KeychainStore
 
@@ -34,6 +35,12 @@ public final class PinentryCoordinator {
             (cont: CheckedContinuation<DialogResult, Never>) in
             self.show(spec: spec, settings: settings, continuation: cont)
         }
+    }
+
+    /// The timeout a dialog would get now, for prompts shown before the dialog.
+    public func effectiveTimeout(requested: Int?) async -> TimeInterval? {
+        Self.effectiveTimeout(
+            requested: requested, fallback: await settingsStore.load().defaultTimeout)
     }
 
     /// The dialog timeout: gpg-agent's SETTIMEOUT when it sent one (0 means

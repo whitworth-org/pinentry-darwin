@@ -20,6 +20,7 @@
 //     text. Wire response is a generic ERR.
 
 import Foundation
+import LocalAuthentication
 import os
 import AssuanProtocol
 import KeychainStore
@@ -103,6 +104,20 @@ private struct DialogState {
     }
 }
 
+// MARK: - PassphraseStore
+
+/// What the loop needs from the keychain. Tests substitute calls that block, as a Touch ID sheet
+/// nobody answers does.
+protocol PassphraseStore: Sendable {
+    func lookup(fingerprint: String, policy: KeyPolicy?, context: LAContext?) throws -> SecureBytes?
+    func store(
+        fingerprint: String, label: String?, passphrase: SecureBytes, policy: KeyPolicy?
+    ) throws
+    func clear(fingerprint: String) throws
+}
+
+extension KeychainStore: PassphraseStore {}
+
 // MARK: - AssuanLoop
 
 @MainActor
@@ -112,7 +127,7 @@ final class AssuanLoop {
 
     private let session: Session
     private let coordinator: PinentryCoordinator
-    private let keychain: KeychainStore
+    private let keychain: any PassphraseStore
     private let prefs: UserPrefs
     private let keyPolicies: KeyPolicyStore
 
@@ -137,12 +152,16 @@ final class AssuanLoop {
     /// dropped. Real agents send none; a few tolerates a stray bad line.
     private static let maxConsecutiveMalformedLines = 8
 
+    /// How long a save may delay the next command, and so our exit. gpg-agent already has the
+    /// passphrase by then, but it waits for this process to exit before it goes on.
+    var saveLimitSeconds: TimeInterval = 5
+
     // MARK: Init
 
     init(
         session: Session,
         coordinator: PinentryCoordinator,
-        keychain: KeychainStore,
+        keychain: any PassphraseStore,
         prefs: UserPrefs,
         keyPolicies: KeyPolicyStore = KeyPolicyStore()
     ) {
@@ -312,121 +331,80 @@ final class AssuanLoop {
     // MARK: GETPIN
 
     private func handleGetPin() async {
-        // Build an LAContext for this request. The sanitized SETDESC
-        // becomes the Touch ID sheet's `localizedReason` so the user can
-        // confirm the prompt is for THEIR GPG key (anti-phishing).
-        // Shared by the keychain read and the Secure Enclave unwrap.
-        Authenticator.logCapabilityOnce()
-        let reason = Authenticator.sanitize(dialog.description)
-        let laContext = Authenticator.makeContext(reason: reason)
-
-        // 1. Cache lookup, if eligible and not yet tried this session.
-        //    `--no-symkey-cache` suppresses the cache entirely for this
-        //    session (gpg-agent sent it because the operation is a
-        //    symmetric-encryption one and the user opted out of caching).
-        if !triedKeychainThisSession,
-           case .key(_, let fpr)? = dialog.keyInfo,
-           optionState.allowExternalPasswordCache,
-           !optionState.noSymkeyCache,
-           prefs.keychainEnabled
-        {
-            triedKeychainThisSession = true
-            let lookupPolicy = keyPolicies.policy(for: fpr)
-            do {
-                if let cached = try keychain.lookup(
-                    fingerprint: fpr,
-                    policy: lookupPolicy,
-                    context: laContext
-                ) {
-                    log.info("returning cached passphrase from keychain")
-                    await reply(.status(keyword: "PASSWORD_FROM_CACHE",
-                                        parameters: ""))
-                    await reply(.data(cached))
-                    await reply(.ok)
-                    dialog.error = nil
-                    return
-                }
-            } catch let kse as KeychainStoreError {
-                // Lookup failures are non-fatal — fall through to UI.
-                // OSStatus is non-sensitive and helps post-mortem diagnosis
-                // when the cache path silently degrades (e.g. errSec
-                // MissingEntitlement on an ad-hoc-signed dev build).
-                log.error("keychain lookup failed: \(Self.describe(kse), privacy: .public); falling back to UI")
-            } catch {
-                log.error("keychain lookup failed; falling back to UI")
+        do {
+            if let cached = try await cachedPassphrase() {
+                log.info("returning cached passphrase from keychain")
+                await reply(.status(keyword: "PASSWORD_FROM_CACHE", parameters: ""))
+                await reply(.data(cached))
+                await reply(.ok)
+                dialog.error = nil
+                return
             }
+        } catch is DeadlineExceeded {
+            log.info("Touch ID not answered within the timeout")
+            await reply(.err(code: AssuanError.timeout, message: "Operation timed out"))
+            dialog.error = nil
+            return
+        } catch let kse as KeychainStoreError {
+            // Lookup failures are non-fatal — fall through to UI.
+            // OSStatus is non-sensitive and helps post-mortem diagnosis
+            // when the cache path silently degrades (e.g. errSec
+            // MissingEntitlement on an ad-hoc-signed dev build).
+            log.error(
+                "keychain lookup failed: \(Self.describe(kse), privacy: .public); showing dialog")
+        } catch {
+            log.error("keychain lookup failed; falling back to UI")
         }
 
-        // 2. Build spec and present.
-        let spec = buildPinSpec()
-        let result = await coordinator.present(spec)
+        await askForPin()
+    }
+
+    /// Look the passphrase up in the keychain, if eligible and not yet tried this session.
+    ///
+    /// The lookup can show a Touch ID sheet, so it is subject to the same timeout as the dialog.
+    /// Throws `DeadlineExceeded` when that expires. If the user dismisses the sheet instead, the
+    /// dialog that follows gets the full timeout again.
+    private func cachedPassphrase() async throws -> SecureBytes? {
+        // `--no-symkey-cache` suppresses the cache entirely for this
+        // session (gpg-agent sent it because the operation is a
+        // symmetric-encryption one and the user opted out of caching).
+        guard !triedKeychainThisSession,
+              case .key(_, let fpr)? = dialog.keyInfo,
+              optionState.allowExternalPasswordCache,
+              !optionState.noSymkeyCache,
+              prefs.keychainEnabled
+        else { return nil }
+        triedKeychainThisSession = true
+
+        // The sanitized SETDESC becomes the Touch ID sheet's
+        // `localizedReason` so the user can confirm the prompt is for
+        // THEIR GPG key (anti-phishing). Shared by the keychain read and
+        // the Secure Enclave unwrap.
+        Authenticator.logCapabilityOnce()
+        let reason = Authenticator.sanitize(dialog.description)
+        // Not marked Sendable, but `invalidate()` exists to end an evaluation that another thread
+        // is blocked in, and that is the only call made here while the lookup is running.
+        nonisolated(unsafe) let context = Authenticator.makeContext(reason: reason)
+
+        let limit = await coordinator.effectiveTimeout(requested: dialog.timeoutSeconds)
+        let policy = keyPolicies.policy(for: fpr)
+        do {
+            return try await runBlocking(limit: limit) { [keychain] in
+                try unsafe keychain.lookup(fingerprint: fpr, policy: policy, context: context)
+            }
+        } catch let expired as DeadlineExceeded {
+            // Dismisses the sheet, and makes the abandoned lookup fail instead of prompting again.
+            unsafe context.invalidate()
+            throw expired
+        }
+    }
+
+    private func askForPin() async {
+        let result = await coordinator.present(buildPinSpec())
 
         switch result {
         case .pin(let secure, let savedToKeychain):
-            // Optional store-on-submit. Best effort: any failure is logged
-            // but does not prevent us from returning the passphrase.
-            //
-            // Diagnostic logging: emit one info line per submit naming
-            // which gate the store path took. The fingerprint is logged
-            // .private (correlates to the user's keys) but the gate
-            // outcome is .public so post-mortems can tell at a glance
-            // whether the user ticked Save in Keychain, whether the spec
-            // had a keyinfo, and whether the user disabled the cache.
-            if savedToKeychain,
-               case .key(_, let fpr)? = dialog.keyInfo,
-               prefs.keychainEnabled,
-               !optionState.noSymkeyCache
-            {
-                // KC-7: do NOT use the parsed user-id as kSecAttrLabel.
-                // The label is visible in Keychain Access metadata
-                // (clear-text browsable by any same-user process), so
-                // shipping a mailbox-form user-id leaks PII. Use a
-                // generic, fingerprint-anchored label instead. The
-                // user-id can still be derived offline by anyone who
-                // already has the fingerprint.
-                let label = "GnuPG passphrase (\(fpr.prefix(16)))"
-                let policy = keyPolicies.policy(for: fpr)
-                do {
-                    try keychain.store(fingerprint: fpr,
-                                       label: label,
-                                       passphrase: secure,
-                                       policy: policy)
-                    log.info("keychain store ok; fingerprint=\(fpr, privacy: .private)")
-                } catch let kse as KeychainStoreError {
-                    log.error("keychain store failed: \(Self.describe(kse), privacy: .public); passphrase not cached")
-                } catch {
-                    log.error("keychain store failed (unknown); passphrase not cached")
-                }
-            } else {
-                // Diagnostic: explain why we skipped the store path so
-                // post-mortems can tell apart "user unticked Save",
-                // "no SETKEYINFO", and "keychainEnabled=false".
-                let why: String
-                if !savedToKeychain {
-                    why = "user-unchecked-save"
-                } else if dialog.keyInfo == nil {
-                    why = "no-keyinfo"
-                } else if optionState.noSymkeyCache {
-                    why = "no-symkey-cache"
-                } else {
-                    why = "prefs-disabled"
-                }
-                log.info("keychain store skipped: \(why, privacy: .public)")
-            }
-
-            await reply(.data(secure))
-            if dialog.repeatPrompt != nil {
-                await reply(.status(keyword: "PIN_REPEATED", parameters: ""))
-            }
-            await reply(.ok)
-
-            // L-3: deterministically zero the egress buffer now that the
-            // wire write (and any keychain store above) have consumed it.
-            // The view-model deliberately does NOT wipe `pin` on submit —
-            // it is consumed here, after `coordinator.present` returns — so
-            // this is the correct and only safe place to reset it. After
-            // this point `secure` is empty; nothing downstream reads it.
-            secure.reset()
+            await deliver(secure, save: savedToKeychain)
 
         case .canceled:
             await reply(.err(code: AssuanError.canceled,
@@ -449,6 +427,69 @@ final class AssuanLoop {
 
         // Per upstream: clear the one-shot error after each GETPIN.
         dialog.error = nil
+    }
+
+    /// Send the passphrase the user typed, then save it if asked to.
+    func deliver(_ secure: SecureBytes, save: Bool) async {
+        await reply(.data(secure))
+        if dialog.repeatPrompt != nil {
+            await reply(.status(keyword: "PIN_REPEATED", parameters: ""))
+        }
+        await reply(.ok)
+
+        // L-3: deterministically zero the buffer now that the wire write
+        // and any keychain store have consumed it. The view-model
+        // deliberately does NOT wipe `pin` on submit, so this is the only
+        // place to reset it. An abandoned save may still be reading it:
+        // then it is zeroed when the last reference goes away.
+        if await saveIfRequested(secure, requested: save) {
+            secure.reset()
+        }
+    }
+
+    /// Best effort: any failure is logged, and gpg-agent already has the passphrase. Returns false
+    /// when the save was abandoned and may still be using `secure`.
+    ///
+    /// Diagnostic logging: emit one info line per submit naming which gate the store path took.
+    /// The fingerprint is logged .private (correlates to the user's keys) but the gate outcome is
+    /// .public so post-mortems can tell at a glance why nothing was saved.
+    private func saveIfRequested(_ secure: SecureBytes, requested: Bool) async -> Bool {
+        guard requested else { return skipSave("user-unchecked-save") }
+        guard case .key(_, let fpr)? = dialog.keyInfo else { return skipSave("no-keyinfo") }
+        guard !optionState.noSymkeyCache else { return skipSave("no-symkey-cache") }
+        guard prefs.keychainEnabled else { return skipSave("prefs-disabled") }
+
+        // KC-7: do NOT use the parsed user-id as kSecAttrLabel.
+        // The label is visible in Keychain Access metadata
+        // (clear-text browsable by any same-user process), so
+        // shipping a mailbox-form user-id leaks PII. Use a
+        // generic, fingerprint-anchored label instead. The
+        // user-id can still be derived offline by anyone who
+        // already has the fingerprint.
+        let label = "GnuPG passphrase (\(fpr.prefix(16)))"
+        let policy = keyPolicies.policy(for: fpr)
+        let limit = saveLimitSeconds
+        do {
+            try await runBlocking(limit: limit) { [keychain] in
+                try keychain.store(
+                    fingerprint: fpr, label: label, passphrase: secure, policy: policy)
+            }
+            log.info("keychain store ok; fingerprint=\(fpr, privacy: .private)")
+        } catch is DeadlineExceeded {
+            log.error("keychain store abandoned after \(limit, privacy: .public)s")
+            return false
+        } catch let kse as KeychainStoreError {
+            log.error(
+                "keychain store failed: \(Self.describe(kse), privacy: .public); not cached")
+        } catch {
+            log.error("keychain store failed (unknown); passphrase not cached")
+        }
+        return true
+    }
+
+    private func skipSave(_ why: String) -> Bool {
+        log.info("keychain store skipped: \(why, privacy: .public)")
+        return true
     }
 
     // MARK: CONFIRM
