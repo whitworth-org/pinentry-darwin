@@ -68,15 +68,22 @@ public enum Response: Sendable {
 
 // MARK: - Error codes
 
+/// The codes gpg-agent expects after `ERR`: a libgpg-error source in the top byte, and one of its
+/// error codes below. `gpg-error <number>` decodes them.
 public enum AssuanError {
+    /// `GPG_ERR_SOURCE_PINENTRY`
+    private static let source: UInt32 = 5 << 24
+
     /// `GPG_ERR_CANCELED` — user dismissed the dialog.
-    public static let canceled: UInt32 = 83886090
+    public static let canceled = source | 99
+    /// `GPG_ERR_TIMEOUT` — nobody answered within `SETTIMEOUT` seconds.
+    public static let timeout = source | 62
     /// `GPG_ERR_NOT_CONFIRMED` — confirm dialog returned "No".
-    public static let notConfirmed: UInt32 = 83886091
+    public static let notConfirmed = source | 114
     /// `GPG_ERR_LOCALE_PROBLEM` — locale setup failed.
-    public static let localeProblem: UInt32 = 83886084
+    public static let localeProblem = source | 166
     /// `GPG_ERR_GENERAL` — fallback when nothing more specific applies.
-    public static let general: UInt32 = 83886126
+    public static let general = source | 1
 }
 
 // MARK: - Wire encoding

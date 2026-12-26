@@ -438,7 +438,7 @@ final class AssuanLoop {
                              message: "Operation cancelled"))
 
         case .timedOut:
-            await reply(.err(code: AssuanError.canceled,
+            await reply(.err(code: AssuanError.timeout,
                              message: "Operation timed out"))
 
         case .confirmed, .notConfirmed:
@@ -471,7 +471,7 @@ final class AssuanLoop {
             await reply(.err(code: AssuanError.canceled,
                              message: "Operation cancelled"))
         case .timedOut:
-            await reply(.err(code: AssuanError.canceled,
+            await reply(.err(code: AssuanError.timeout,
                              message: "Operation timed out"))
         case .pin:
             // Should not occur for CONFIRM; treat as cancel.

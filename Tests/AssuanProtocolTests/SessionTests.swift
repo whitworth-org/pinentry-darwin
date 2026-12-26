@@ -378,7 +378,7 @@ final class SessionTests: XCTestCase {
         let (session, _, agentRead) = makeSession()
         try await session.send(.err(code: AssuanError.canceled, message: "Operation cancelled"))
         let line = try readLine(agentRead)
-        XCTAssertEqual(line, "ERR 83886090 Operation cancelled")
+        XCTAssertEqual(line, "ERR 83886179 Operation cancelled")
     }
 
     // MARK: Status line
@@ -414,5 +414,15 @@ final class SessionTests: XCTestCase {
             }
             buffer.append(chunk)
         }
+    }
+
+    /// `gpg-error <number>` prints the matching name for each of these. gpg-agent acts
+    /// on them, so they are written out here rather than computed the way the source does.
+    func testErrorCodesMatchLibgpgError() {
+        XCTAssertEqual(AssuanError.general, 83_886_081)
+        XCTAssertEqual(AssuanError.timeout, 83_886_142)
+        XCTAssertEqual(AssuanError.canceled, 83_886_179)
+        XCTAssertEqual(AssuanError.notConfirmed, 83_886_194)
+        XCTAssertEqual(AssuanError.localeProblem, 83_886_246)
     }
 }
