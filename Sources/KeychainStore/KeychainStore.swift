@@ -339,6 +339,13 @@ public struct KeychainStore: Sendable {
             // wrapped bytes to gpg-agent as if they were the passphrase.
             keychainLogger.info("saved entry could not be opened this time; keeping it")
             return nil
+        } catch SecureEnclaveWrapError.unsupportedVersion(let version)
+            where version > SecureEnclaveWrap.currentVersion
+        {
+            // The newer build that saved this entry can still open it.
+            keychainLogger.info(
+                "saved entry has newer format \(version, privacy: .public); keeping it")
+            return nil
         } catch SecureEnclaveWrapError.authenticationFailed,
                 SecureEnclaveWrapError.missingWrapKey,
                 SecureEnclaveWrapError.malformedBlob,

@@ -46,11 +46,12 @@ final class SecureEnclaveWrapTests: XCTestCase {
         XCTAssertTrue(SecureEnclaveWrap.isWrapped(Data([0x01, 0x04, 0xAA, 0xBB])))
     }
 
-    func testIsWrappedAcceptsCurrentVersionButNotUnknownOnes() {
-        let current = SecureEnclaveWrap.currentVersion
-        XCTAssertTrue(SecureEnclaveWrap.isWrapped(Data([current, 0x04, 0xAA])))
-        XCTAssertFalse(SecureEnclaveWrap.isWrapped(Data([0x00, 0x04, 0xAA])))
-        XCTAssertFalse(SecureEnclaveWrap.isWrapped(Data([current + 1, 0x04, 0xAA])))
+    func testIsWrappedAcceptsEveryReservedVersionAndNothingElse() {
+        for version in UInt8.min...UInt8.max {
+            XCTAssertEqual(
+                SecureEnclaveWrap.isWrapped(Data([version, 0x04, 0xAA])),
+                (0x01...0x1F).contains(version), "version \(version)")
+        }
     }
 
     /// The `SecureBytes` overload (used on keychain read-back, where the payload may be a

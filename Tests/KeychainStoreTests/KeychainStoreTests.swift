@@ -359,6 +359,18 @@ final class KeychainStoreTests: XCTestCase {
         XCTAssertEqual(try f.handles.loadDataRepresentation(fingerprint: f.fpr), rejected)
     }
 
+    /// After a downgrade, the newer build's entry must be neither used as a passphrase nor lost.
+    func testEntryFromANewerVersionIsKept() throws {
+        try skipUnlessWrapTestable()
+        let f = WrapFixture()
+        defer { try? f.store.clear(fingerprint: f.fpr) }
+        let newer = Data([SecureEnclaveWrap.currentVersion + 1, 0x04, 0xAA, 0xBB])
+        try f.saveRow(newer)
+
+        XCTAssertNil(try f.store.lookup(fingerprint: f.fpr))
+        XCTAssertEqual(try f.row(), newer)
+    }
+
     func testEntryThatCanNeverBeOpenedIsDeleted() throws {
         try skipUnlessWrapTestable()
         let f = WrapFixture()

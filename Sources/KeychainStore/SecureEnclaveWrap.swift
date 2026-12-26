@@ -51,8 +51,10 @@
 // gpg-agent as a passphrase.
 //
 // Detection of unwrapped entries (pinentry-mac, pre-Tier-3 pinentry-darwin):
-//   first byte is a known version AND second byte == 0x04 → wrapped.
+//   first byte is 0x01...0x1F AND second byte == 0x04 → wrapped.
 //   Anything else → unwrapped passphrase.
+// That range is reserved for versions, so a build also recognises entries saved by a newer one. It
+// cannot open them, but keeps them and never hands them to gpg-agent as a passphrase.
 // A human-typed UTF-8 passphrase whose first two bytes are a control
 // character + EOT is essentially impossible; binary passphrases that happen to
 // start with that pair would be misinterpreted (acceptable: pinentry's
@@ -224,6 +226,10 @@ public enum SecureEnclaveWrap {
     /// Release 1.4.0: the key handle is in `SEWrapKeyStore`, not in the blob.
     private static let separateHandleVersion: UInt8 = 0x02
 
+    /// Every version byte there is or will be. All are control characters, which no typed
+    /// passphrase starts with.
+    private static let versions: ClosedRange<UInt8> = 0x01...0x1F
+
     /// Second byte of every blob. With the version byte it says "this is a
     /// wrapped blob, not a passphrase that happens to start with a control
     /// character." Every version has the same value here.
@@ -249,7 +255,7 @@ public enum SecureEnclaveWrap {
 
     // MARK: Wire format helpers
 
-    /// Quick discriminator: does `blob` carry a known version + marker byte?
+    /// Quick discriminator: does `blob` carry a version + marker byte?
     /// `false` means treat as an unwrapped passphrase.
     public static func isWrapped(_ blob: Data) -> Bool {
         blob.count >= 2
@@ -265,7 +271,7 @@ public enum SecureEnclaveWrap {
     }
 
     private static func isMarker(_ version: UInt8, _ marker: UInt8) -> Bool {
-        (0x01...currentVersion).contains(version) && marker == wrapMarker
+        versions.contains(version) && marker == wrapMarker
     }
 
     // MARK: Wrap
