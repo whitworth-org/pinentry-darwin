@@ -20,14 +20,14 @@ class PinentryDarwin < Formula
   desc "Modern Swift 6 / SwiftUI replacement for pinentry-mac"
   homepage "https://github.com/whitworth-org/pinentry-darwin"
   license "MIT"
-  version "1.4.0"
+  version "1.4.1"
 
   # The URL/sha256 pair is updated per release; the sha256 is the hash of
   # the notarized tarball published in the release's sha256sums.txt.
   on_macos do
     on_arm do
       url "https://github.com/whitworth-org/pinentry-darwin/releases/download/v#{version}/pinentry-darwin-#{version}-arm64.tar.gz"
-      sha256 "c7223b14cf3a4a9bff287fbdc09e03142cf0a759061a2d8c0c8b30100cfb8204"
+      sha256 "5487a82fcdd3716a896dc10ea950ffe0b9a9ceb4ae3fafa61dbbd53c9fb6fc1e"
     end
     on_intel do
       odie "pinentry-darwin currently ships arm64-only. Build from source on Intel: brew install --build-from-source pinentry-darwin"
