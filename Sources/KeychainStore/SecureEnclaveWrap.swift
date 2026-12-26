@@ -7,7 +7,7 @@
 // --------------
 // Passphrases stored in the data-protection keychain are now wrapped under
 // a per-fingerprint ML-KEM-1024 key resident in the Secure Enclave (SE).
-// A new wrap key is generated on every store and persisted as
+// A new wrap key is generated on every store and persisted inside the blob as
 // CryptoKit's opaque `dataRepresentation` (an SE-encrypted handle, safe to
 // store anywhere — only the same SE can unwrap it).
 //
@@ -22,12 +22,18 @@
 // Blob layout (stored as the keychain entry's `kSecValueData`)
 // -------------------------------------------------------------
 //   offset  length  field
-//   0       1       version byte (0x02)
+//   0       1       version byte (0x03)
 //   1       1       marker byte (0x04), see "Detection" below
-//   2       1568    ML-KEM-1024 encapsulated key
-//   1570    ≥29     AES-GCM SealedBox.combined: nonce(12) || ct(N) || tag(16)
+//   2       2       H, length of the key handle (big-endian)
+//   4       H       SE key handle (`dataRepresentation`, about 2 KB)
+//   4+H     1568    ML-KEM-1024 encapsulated key
+//   1572+H  ≥29     AES-GCM SealedBox.combined: nonce(12) || ct(N) || tag(16)
 //
-// Total = 1598 + N bytes for an N-byte plaintext.
+// The handle and the ciphertext share one keychain item so that one write replaces both. An
+// interrupted save leaves the previous entry complete and readable.
+//
+// Version 0x02 (release 1.4.0) has no length or handle field: the handle is a separate keychain
+// item, see `SEWrapKeyStore`. Such entries are still read, and become 0x03 when next saved.
 //
 // Key derivation
 // --------------
@@ -52,32 +58,17 @@
 // start with that pair would be misinterpreted (acceptable: pinentry's
 // own GETPIN flow produces only UTF-8 passphrases).
 //
-// Per-fingerprint SE key storage
-// ------------------------------
-// One SE key per GPG fingerprint, persisted to the data-protection
-// keychain under service `GnuPG-SEWrap`, account `<fingerprint-lower>`,
-// holding the `dataRepresentation` bytes.
-//
-// SL-4: storing the handle in UserDefaults (the prior design) let any
-// same-user process enumerate, relocate, or delete it — the lever for
-// downgrade / cache-poisoning attacks on the wrap path. The keychain
-// gives the handle the same code-signature ACL the passphrase entry
-// gets. No `.userPresence` ACL is applied: the handle is itself
-// SE-encrypted and useless without the chip, and gating its read on
-// Touch ID would fire a redundant prompt before the real SE
-// decapsulation prompt fires on unwrap.
-//
 // Lifecycle
 // ---------
 //   - Every store → a fresh SE key replaces the previous one, so the key
 //     always carries the current KeyPolicy and the current biometric set.
-//   - CLEARPASSPHRASE (or per-key Forget) → delete the handle. The blob
-//     cannot be decrypted after that, even if its row survives.
+//   - CLEARPASSPHRASE (or per-key Forget) → delete the entry, and the
+//     separate handle of a version 0x02 entry.
 //   - Biometric re-enrollment (with policy = biometryCurrentSet) → the
 //     SE chip refuses the key. Unwrap fails and the caller re-prompts.
 //   - Migration Assistant → SE keys do not transfer; the
 //     dataRepresentation is opaque to the destination SE. Unwrap fails;
-//     caller treats as cache miss + cleans up.
+//     caller treats as cache miss.
 //   - Pre-T2 Intel Macs (no SE) → `isAvailable` reports false; the
 //     wrap path falls back to writing the passphrase unwrapped (legacy
 //     layout). The `.userPresence` ACL on the keychain entry is the
@@ -105,38 +96,30 @@ public enum SecureEnclaveWrapError: Error, Equatable {
     case encapsulationFailed(String)
     case sealedBoxFailed(String)
     case missingWrapKey
-    /// AES-GCM tag verification failed, or the SE refused the key —
-    /// typically SE key invalidation or the wrong wrap key for this
-    /// fingerprint. Callers treat this as a cache miss + cleanup.
+    /// AES-GCM tag verification failed, or the SE refused the key itself.
+    /// Neither can succeed later, so callers treat this as a cache miss +
+    /// cleanup.
     case authenticationFailed
-    /// The user did not complete the Touch ID / passcode check (cancelled,
-    /// locked out, or no UI available). The blob is still good, so callers
-    /// must keep it.
-    case userNotAuthenticated
-    /// The keychain refused to persist the wrap-key handle.
-    case handleStoreFailed(OSStatus)
-    /// The stored handle bytes were rejected by
-    /// `SecureEnclave.MLKEM1024.PrivateKey(dataRepresentation:)`
-    /// (SL-5). This is a corrupt / foreign-SE handle, NOT a genuine
-    /// biometric or auth failure. Kept distinct from
-    /// `authenticationFailed` so `unwrapIfNeeded` can drop only the
-    /// regenerable wrap key without deleting the user's real keychain
-    /// row.
+    /// The key could not be used this time: the user did not complete the
+    /// Touch ID / passcode check, or the SE or authentication service
+    /// failed. The blob may still be good, so callers must keep it.
+    case keyUseFailed
+    /// The keychain could not say whether a version 0x02 handle exists, for
+    /// example because the Mac is locked. Callers must keep the entry.
+    case handleReadFailed(OSStatus)
+    /// `SecureEnclave.MLKEM1024.PrivateKey(dataRepresentation:)` rejected
+    /// the handle (SL-5). Callers must keep the entry and the handle: only
+    /// this handle can ever open the blob, and the failure may not last.
     case keyHandleDecodeFailed
 }
 
 // MARK: - SEWrapKeyStore
 
-/// Persists CryptoKit `SecureEnclave.MLKEM1024.PrivateKey`
-/// `dataRepresentation` per fingerprint in the data-protection keychain.
+/// Reads and deletes the separate wrap-key handles of version 0x02 entries, written by release
+/// 1.4.0. Nothing writes them any more: version 0x03 entries carry their own handle.
 ///
-/// SL-4: the prior design stored these handles in UserDefaults, where any
-/// same-user process could enumerate, relocate, or delete them. A keychain
-/// row gives the handle the same code-signature ACL the passphrase entry
-/// gets. The bytes are themselves SE-encrypted (only the same SE chip can
-/// use them), so no `.userPresence` ACL is applied — `whenUnlocked,
-/// ThisDeviceOnly` is sufficient and avoids a redundant Touch ID prompt on
-/// handle read.
+/// They are in the data-protection keychain under service `GnuPG-SEWrap`, account
+/// `<fingerprint-lower>`. They have no `.userPresence` ACL, so reading one never prompts.
 ///
 /// `service` and `useDataProtectionKeychain` are injectable for the same
 /// reason `KeychainStore` injects them: the `swift test` binary is
@@ -152,6 +135,14 @@ public struct SEWrapKeyStore: @unchecked Sendable {
     private let service: String
     private let useDataProtectionKeychain: Bool
 
+    /// The keychain read. Tests replace it to simulate failures that cannot be provoked.
+    var copyMatching: @Sendable (CFDictionary) -> (OSStatus, CFTypeRef?) = { query in
+        var item: CFTypeRef?
+        // `&item` is a valid out-pointer for the duration of the call.
+        let status = unsafe SecItemCopyMatching(query, &item)
+        return (status, item)
+    }
+
     public init(
         service: String = SEWrapKeyStore.defaultService,
         useDataProtectionKeychain: Bool = true
@@ -160,47 +151,37 @@ public struct SEWrapKeyStore: @unchecked Sendable {
         self.useDataProtectionKeychain = useDataProtectionKeychain
     }
 
-    public func loadDataRepresentation(fingerprint: String) -> Data? {
+    /// The handle for `fingerprint`, or nil when there is none.
+    ///
+    /// Throws `handleReadFailed` for every other failure. The caller deletes the entry when the
+    /// handle is missing, so "could not read" must never look like "missing".
+    public func loadDataRepresentation(fingerprint: String) throws -> Data? {
         var query = baseQuery(fingerprint: fingerprint)
         query[kSecReturnData as String] = kCFBooleanTrue as Any
         query[kSecMatchLimit as String] = kSecMatchLimitOne
-        // The handle is SE-encrypted, not ACL-gated; a read must never
-        // block on an auth prompt.
-        query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUISkip
+        if !useDataProtectionKeychain {
+            // Only the legacy keychain can prompt for an item without an ACL. Not set otherwise,
+            // because a skipped item is reported as not found.
+            query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUISkip
+        }
 
+        var status = OSStatus(errSecSuccess)
         var item: CFTypeRef?
-        // `&item` is a valid out-pointer for the duration of the call.
-        let status = unsafe SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess,
-              let data = item as? Data,
-              !data.isEmpty
-        else {
-            return nil
+        var attempts = 0
+        // One retry: the keychain daemon can return errSecAuthFailed spuriously.
+        repeat {
+            (status, item) = copyMatching(query as CFDictionary)
+            attempts += 1
+        } while status == errSecAuthFailed && attempts < 2
+
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else {
+            throw SecureEnclaveWrapError.handleReadFailed(status)
+        }
+        guard let data = item as? Data else {
+            throw SecureEnclaveWrapError.handleReadFailed(errSecInternalError)
         }
         return data
-    }
-
-    /// Insert or replace the handle for `fingerprint`.
-    ///
-    /// Throws `handleStoreFailed` when the keychain refuses the write. A blob sealed to a
-    /// handle that was not saved could never be opened.
-    public func store(dataRepresentation: Data, fingerprint: String) throws {
-        // Upsert: try add, fall back to update on a duplicate.
-        var add = baseQuery(fingerprint: fingerprint)
-        add[kSecValueData as String] = dataRepresentation as CFData
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        var status = SecItemAdd(add as CFDictionary, nil)
-        if status == errSecDuplicateItem {
-            let attrs: [String: Any] = [
-                kSecValueData as String: dataRepresentation as CFData,
-            ]
-            status = SecItemUpdate(
-                baseQuery(fingerprint: fingerprint) as CFDictionary, attrs as CFDictionary
-            )
-        }
-        guard status == errSecSuccess else {
-            throw SecureEnclaveWrapError.handleStoreFailed(status)
-        }
     }
 
     /// Delete the handle for `fingerprint`. Idempotent: `errSecItemNotFound` is not an error.
@@ -238,15 +219,21 @@ public struct SEWrapKeyStore: @unchecked Sendable {
 public enum SecureEnclaveWrap {
 
     /// Magic / version byte of the wrap blob. Bumped on any layout change.
-    public static let currentVersion: UInt8 = 0x02
+    public static let currentVersion: UInt8 = 0x03
+
+    /// Release 1.4.0: the key handle is in `SEWrapKeyStore`, not in the blob.
+    private static let separateHandleVersion: UInt8 = 0x02
 
     /// Second byte of every blob. With the version byte it says "this is a
     /// wrapped blob, not a passphrase that happens to start with a control
-    /// character." Version 0x01 had the same value here.
+    /// character." Every version has the same value here.
     private static let wrapMarker: UInt8 = 0x04
 
     /// version(1) || marker(1)
     private static let headerBytes = 2
+
+    /// Size of the big-endian key-handle length field.
+    private static let handleLengthBytes = 2
 
     /// HKDF info label — bumped on any KDF / cipher change.
     private static let hkdfLabel = Data("pinentry-darwin-wrap-v2".utf8)
@@ -283,42 +270,45 @@ public enum SecureEnclaveWrap {
 
     // MARK: Wrap
 
-    /// Wrap `passphrase` under a new SE key, which replaces any previous
-    /// key for `fingerprint`. Generating the key does not prompt.
+    /// Wrap `passphrase` under a new SE key, whose handle is part of the
+    /// returned blob. Nothing is saved. Generating the key does not prompt.
     ///
     /// The key is never reused: its access control is fixed at creation, so
     /// an old key would keep an old, possibly weaker, `policy`, or a
     /// biometric set that has since changed. `policy` maps to the same flags
     /// as the keychain entry, so a single LAContext can unlock both.
     ///
-    /// CONCURRENCY: two concurrent wraps for one fingerprint leave only the
-    /// last blob readable. gpg-agent drives pinentry from a serial loop, so
-    /// callers do not do this; the loser would be a cache miss.
-    ///
     /// Throws `enclaveUnavailable` on hardware without an SE — the
     /// caller falls back to non-wrapped storage.
     public static func wrap(
         passphrase: SecureBytes,
         fingerprint: String,
-        policy: KeyPolicy,
-        store: SEWrapKeyStore = SEWrapKeyStore()
+        policy: KeyPolicy
     ) throws -> Data {
         guard isAvailable else { throw SecureEnclaveWrapError.enclaveUnavailable }
 
         let seKey = try generateWrapKey(policy: policy)
-        let blob = try seal(passphrase: passphrase, fingerprint: fingerprint, to: seKey.publicKey)
-        try store.store(dataRepresentation: seKey.dataRepresentation, fingerprint: fingerprint)
-        return blob
+        return try seal(
+            passphrase: passphrase,
+            fingerprint: fingerprint,
+            to: seKey.publicKey,
+            handle: seKey.dataRepresentation
+        )
     }
 
     /// Encrypt `passphrase` to `sePublic` and assemble the blob. Software only.
+    /// `handle` is the `dataRepresentation` of the private half.
     static func seal(
         passphrase: SecureBytes,
         fingerprint: String,
-        to sePublic: MLKEM1024.PublicKey
+        to sePublic: MLKEM1024.PublicKey,
+        handle: Data
     ) throws -> Data {
         guard !passphrase.isEmpty else {
             throw SecureEnclaveWrapError.sealedBoxFailed("empty passphrase")
+        }
+        guard let handleLength = UInt16(exactly: handle.count), handleLength > 0 else {
+            throw SecureEnclaveWrapError.sealedBoxFailed("key handle is \(handle.count) bytes")
         }
 
         // 1. Encapsulate a fresh shared secret to the SE key. Software only;
@@ -347,9 +337,7 @@ public enum SecureEnclaveWrap {
         //    SL-5: authenticate the (lowercased) fingerprint as AAD so the
         //    blob is cryptographically bound to the account it is filed
         //    under. A blob relocated to a different fingerprint's keychain
-        //    row fails `open` (tag mismatch) instead of decrypting under a
-        //    matching SE key — closing the relocation lever together with
-        //    the keychain-backed handle store (SL-4).
+        //    row fails `open` (tag mismatch) instead of decrypting.
         let aad = Data(fingerprint.lowercased().utf8)
         let sealed = try unsafe passphrase.withUnsafeBytes { buf -> AES.GCM.SealedBox in
             do {
@@ -365,12 +353,17 @@ public enum SecureEnclaveWrap {
             throw SecureEnclaveWrapError.sealedBoxFailed("SealedBox.combined returned nil")
         }
 
-        // 4. Assemble blob: version(1) || marker(1) || encapsulated(1568) || combined(N+28).
-        var out = Data(capacity: headerBytes + encapsulatedBytes + combined.count)
-        out.append(currentVersion)
-        out.append(wrapMarker)
+        // 4. Assemble the blob, see "Blob layout" above.
+        var out = Data([currentVersion, wrapMarker])
+        out.append(UInt8(handleLength >> 8))
+        out.append(UInt8(handleLength & 0xFF))
+        out.append(handle)
         out.append(encapsulation.encapsulated)
         out.append(combined)
+        // Entries are read back into `SecureBytes`, which cannot hold more than this.
+        guard out.count <= SecureBytes.maxLength else {
+            throw SecureEnclaveWrapError.sealedBoxFailed("passphrase too long to save")
+        }
         return out
     }
 
@@ -389,11 +382,11 @@ public enum SecureEnclaveWrap {
         // Reject a malformed blob before touching the keychain or the SE.
         let parts = try parse(blob)
 
-        // Load the SE key for this fingerprint. Missing wrap key
-        // means: Migration-Assistant-ed keychain or manually deleted SE
-        // key. Surface as a distinct error so the caller can decide to
-        // treat as cache miss + cleanup.
-        guard let rep = store.loadDataRepresentation(fingerprint: fingerprint) else {
+        // Only a version 0x02 blob needs the separate handle. Without it the blob can never be
+        // opened.
+        guard let rep = try parts.handle
+            ?? store.loadDataRepresentation(fingerprint: fingerprint)
+        else {
             throw SecureEnclaveWrapError.missingWrapKey
         }
 
@@ -404,14 +397,7 @@ public enum SecureEnclaveWrap {
                 authenticationContext: context
             )
         } catch {
-            // SL-5: dataRepresentation rejected — corrupt handle bytes, a
-            // key produced by a different SE (Migration Assistant), or SE
-            // re-enrollment that invalidated the handle. This is a
-            // handle-DECODE failure, not a genuine biometric/auth failure,
-            // so it gets its own error case: `unwrapIfNeeded` must NOT
-            // delete the user's real keychain row on this path — it drops
-            // only the regenerable wrap key and re-prompts.
-            log.error("SE key handle decode failed; treating as cache miss")
+            log.error("SE key handle decode failed: \(describe(error), privacy: .public)")
             throw SecureEnclaveWrapError.keyHandleDecodeFailed
         }
 
@@ -425,6 +411,8 @@ public enum SecureEnclaveWrap {
 
     /// The fields of a wrap blob.
     struct BlobParts {
+        /// nil in a version 0x02 blob, whose handle is in `SEWrapKeyStore`.
+        let handle: Data?
         let encapsulated: Data
         let sealed: AES.GCM.SealedBox
     }
@@ -432,25 +420,38 @@ public enum SecureEnclaveWrap {
     /// Split `blob` into its fields, rejecting unknown versions and bad layouts.
     static func parse(_ blob: Data) throws -> BlobParts {
         guard let version = blob.first else { throw SecureEnclaveWrapError.malformedBlob }
-        guard version == currentVersion else {
+        guard version == currentVersion || version == separateHandleVersion else {
             throw SecureEnclaveWrapError.unsupportedVersion(version)
         }
+        guard isWrapped(blob) else { throw SecureEnclaveWrapError.malformedBlob }
+
+        var body = blob.dropFirst(headerBytes)
+        let handle = version == currentVersion ? try takeHandle(from: &body) : nil
         // AES-GCM overhead (12 nonce + 16 tag) + at least one byte of passphrase:
         // `SecureBytes(copying:)` traps on an empty plaintext.
-        let minLen = headerBytes + encapsulatedBytes + 28 + 1
-        guard blob.count >= minLen, isWrapped(blob) else {
+        guard body.count >= encapsulatedBytes + 28 + 1 else {
             throw SecureEnclaveWrapError.malformedBlob
         }
-
-        let body = blob.dropFirst(headerBytes)
         do {
             return BlobParts(
+                handle: handle,
                 encapsulated: Data(body.prefix(encapsulatedBytes)),
                 sealed: try AES.GCM.SealedBox(combined: body.dropFirst(encapsulatedBytes))
             )
         } catch {
             throw SecureEnclaveWrapError.malformedBlob
         }
+    }
+
+    /// Remove the length-prefixed key handle from the front of `body` and return it.
+    private static func takeHandle(from body: inout Data) throws -> Data {
+        let length = body.prefix(handleLengthBytes).reduce(0) { $0 << 8 | Int($1) }
+        let rest = body.dropFirst(handleLengthBytes)
+        guard length > 0, rest.count >= length else {
+            throw SecureEnclaveWrapError.malformedBlob
+        }
+        body = rest.dropFirst(length)
+        return Data(rest.prefix(length))
     }
 
     /// Decrypt `parts`. `decapsulate` uses the private half of `sePublic`.
@@ -466,12 +467,12 @@ public enum SecureEnclaveWrap {
         let shared: SymmetricKey
         do {
             shared = try decapsulate(parts.encapsulated)
-        } catch let error as LAError where isIncompleteAuthentication(error.code) {
-            log.info("user authentication not completed; keeping entry")
-            throw SecureEnclaveWrapError.userNotAuthenticated
-        } catch {
-            log.error("SE decapsulation failed; treating as auth failure")
+        } catch where isKeyRefused(error) {
+            log.error("SE refused the key; the entry can never be opened")
             throw SecureEnclaveWrapError.authenticationFailed
+        } catch {
+            log.error("SE decapsulation failed: \(describe(error), privacy: .public)")
+            throw SecureEnclaveWrapError.keyUseFailed
         }
 
         let aesKey = deriveKey(shared, sePublic: sePublic, encapsulated: parts.encapsulated)
@@ -510,8 +511,7 @@ public enum SecureEnclaveWrap {
 
     // MARK: SE key lifecycle
 
-    /// Delete the per-fingerprint SE key. Idempotent. Call from the
-    /// keychain `clear` path so a re-cache generates a fresh SE key.
+    /// Delete the separate key handle of a version 0x02 entry. Idempotent.
     public static func deleteWrapKey(
         fingerprint: String,
         store: SEWrapKeyStore = SEWrapKeyStore()
@@ -535,15 +535,18 @@ public enum SecureEnclaveWrap {
         )
     }
 
-    /// Whether `code` means the user check did not complete, as opposed to the key being unusable.
-    private static func isIncompleteAuthentication(_ code: LAError.Code) -> Bool {
-        switch code {
-        case .userCancel, .systemCancel, .appCancel, .userFallback, .notInteractive,
-             .authenticationFailed, .biometryLockout, .biometryNotAvailable:
-            return true
-        default:
-            return false
-        }
+    /// Whether `error` is the enclave refusing the key itself, which no retry can fix. The code
+    /// has no public name. Every other error may be temporary, so it must not cost the user
+    /// their saved passphrase.
+    private static func isKeyRefused(_ error: any Error) -> Bool {
+        let error = error as NSError
+        return error.domain == LAError.errorDomain && error.code == -1009
+    }
+
+    /// Domain and code only: they carry nothing about the user or the key.
+    private static func describe(_ error: any Error) -> String {
+        let error = error as NSError
+        return "\(error.domain) \(error.code)"
     }
 
     /// Generate an SE key gated by `policy`. Does NOT prompt: the
